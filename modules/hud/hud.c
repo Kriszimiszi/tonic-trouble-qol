@@ -16,7 +16,10 @@
  * depth and height on screen), and a row into clusters: neighbours closer than CLUSTER_GAP. An object moves only
  * if its cluster, as drawn in the previous frame, lies wholly outside the middle (CenterZone). A line of text is
  * one cluster through the middle, so it stays whole; a HUD element is a cluster in a corner, even when the Esc
- * menu's text shares its row. Something seen for the first time stays put for that one frame.
+ * menu's text shares its row. An object not drawn at all in the previous frame (a HUD item that just appeared,
+ * such as the Look mode camera icon) is not drawn in its first frame if it is outside the middle, so it doesn't
+ * flash at its 4:3 spot before moving; one that was drawn but elsewhere (moved, or a letter shared with another
+ * line) stays put for that frame.
  *
  * Runs inside TTQoL.dll (core/core.c). Settings: [HUD] in TTQoL.ini. Contains no game code.
  * Research: docs/research/06-hud-research.md.
@@ -74,6 +77,7 @@ typedef struct {
 } row_t;
 typedef struct {
     int row;
+    uint32_t obj;
     double x;
 } obj_t;
 static row_t g_rows[2][MAX_ROWS];
@@ -87,6 +91,14 @@ static int find_row(int frame, double z, double y)
         if (fabs(g_rows[frame][i].z - z) < 0.01 && fabs(g_rows[frame][i].y - y) < ROW_DY)
             return i;
     return -1;
+}
+
+static int drawn_in(int frame, uint32_t obj)
+{
+    for (int i = 0; i < g_nobjs[frame]; i++)
+        if (g_objs[frame][i].obj == obj)
+            return 1;
+    return 0;
 }
 
 static int cmp_double(const void *a, const void *b)
@@ -230,6 +242,7 @@ static int hud_hook(uint32_t addr, uint32_t *args, game_fn_t orig, uint32_t *ret
     }
     if (row >= 0 && g_nobjs[g_cur] < MAX_OBJS) {
         g_objs[g_cur][g_nobjs[g_cur]].row = row;
+        g_objs[g_cur][g_nobjs[g_cur]].obj = args[1];
         g_objs[g_cur][g_nobjs[g_cur]++].x = ndc43;
     }
     int prow = find_row(g_cur ^ 1, p[2], ndcy);
@@ -242,6 +255,13 @@ static int hud_hook(uint32_t addr, uint32_t *args, game_fn_t orig, uint32_t *ret
         side = ndc43 < 0 ? -1 : 1; /* the HUD as in play; anything else by the ramp below */
     } else if (side) {
         remember(args[1], ndc43, ndcy, p[2]);
+    }
+
+    /* new on screen and outside the middle: wait a frame to know its cluster rather than flash at the 4:3 spot
+       (no caller of the draw function uses its result) */
+    if (!in_menu && in_middle < 0 && fabs(ndc43) > cfg.center_zone && g_frames > 1 && !drawn_in(g_cur ^ 1, args[1])) {
+        *ret = 0;
+        return 1;
     }
 
     double ramp = 1.0;
