@@ -79,6 +79,7 @@ Each module has its own section, with `Enabled=0` to switch it off.
 | `InstantTurn` | 1 | Older mode only: the drawn view turns with the mouse at once, while the game camera glides after it |
 | `LeadSeconds` | 0.25 | Older mode only: how far ahead the camera aims while you turn, to cancel the game's ~0.3 s camera smoothing |
 | `BehindAngleDeg` | 98.6 | Calibration: where "behind Ed" is relative to his facing |
+| `PauseInCutscenes` | 1 | 1 = the mouse camera pauses during cutscenes and scripted camera shots (the game's camera state is not its normal follow) and takes over again at the next mouse move afterwards |
 | `MouseLook` | 1 | 1 = in Look mode (first person) the mouse turns Ed and tilts the view. `InvertX` / `InvertY` apply |
 | `LookSensitivity` | same as `Sensitivity` | Degrees per mouse count in Look mode, both directions |
 | `LookPitchMinDeg` / `LookPitchMaxDeg` | -80 / 80 | Up/down limits of the Look view (negative = down). The game's own keys reach about -79 / +71 |
@@ -128,7 +129,7 @@ Each module has its own section, with `Enabled=0` to switch it off.
 | `modules\controls\` | The Controls module (mouse buttons in the game's Controls menu) |
 | `modules\hud\` | The HUD module (HUD in the screen's corners on wide screens) |
 | `tests\` | `core_test.c` loads the core twice, as a hot reload does, and checks that module state carries over, that a mismatched interface is refused, the Controls module's binding, menu name and save conversion on a fake action, and that it takes a binding back from `TTQoL-controls.ini` after losing its state. `proxy_test.c` checks that the proxy passes winmm calls through |
-| `docs\research\` | Research notes: the camera research brief, the memory map, and the controls, Look mode, Load Save menu, HUD and dialogue research |
+| `docs\research\` | Research notes: the camera research brief, the memory map, and the controls, Look mode, Load Save menu, HUD, dialogue and cutscene (camera state) research |
 | `TTQoL.ini` | Settings template |
 
 ## Build

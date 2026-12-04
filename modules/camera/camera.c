@@ -56,6 +56,7 @@ static struct {
     double look_pitch_min_deg, look_pitch_max_deg; /* view pitch limits (negative = down) */
     int look_sets_camera;     /* after Look, put the third-person camera behind the direction you looked */
     int look_keys;            /* 1 = the game's keys keep turning and tilting the Look view too */
+    int cine_pause;           /* pause the mouse camera while the game's camera is in a scripted state (cutscenes) */
 } cfg;
 
 static void load_config(void)
@@ -96,6 +97,7 @@ static void load_config(void)
     cfg.look_pitch_max_deg = ini_double(SECTION, "LookPitchMaxDeg", 80.0);
     cfg.look_sets_camera = ini_int(SECTION, "LookSetsCamera", 1);
     cfg.look_keys = ini_int(SECTION, "LookKeys", 0);
+    cfg.cine_pause = ini_int(SECTION, "PauseInCutscenes", 1);
     if (cfg.look_pitch_min_deg < -89.0)
         cfg.look_pitch_min_deg = -89.0;
     if (cfg.look_pitch_max_deg > 89.0)
@@ -114,7 +116,7 @@ static void load_config(void)
 /* state (in the loader's block, so it survives a reload)               */
 /* ------------------------------------------------------------------ */
 
-#define STATE_MAGIC 0x54544D34u /* change when the meaning of a field changes */
+#define STATE_MAGIC 0x54544D35u /* change when the meaning of a field changes */
 
 struct camera_state {
     uint32_t magic, size;
@@ -164,6 +166,9 @@ struct camera_state {
     unsigned look_turns, look_mismatch, look_view_frames;
     int returned;          /* the idle return behind Ed has happened since the last mouse move */
     DWORD last_move_tick;  /* GetTickCount of the last mouse move on either axis */
+    /* cutscenes / scripted camera */
+    int in_cine;           /* the mouse camera is paused: the game's camera is in a scripted state */
+    DWORD cine_clear_tick; /* GetTickCount when the camera state first read normal again (0 = not yet) */
 };
 static struct camera_state *S;
 
@@ -508,6 +513,115 @@ static void look_end(void)
     tlog("mouse look: camera placed behind the look direction (%.1f deg)", S->look_fwd / DEG);
 }
 
+/* ------------------------------------------------------------------ */
+/* cutscenes and scripted cameras                                       */
+/* ------------------------------------------------------------------ */
+
+/* The camera's state, an int at +0x98 of a settings set (set +0x04 of the camera data block is the current one;
+   the game's camera-info display reads it through 0x426EF0 and names it; scripts set it through 0x426F00).
+   0 Normal, 1 Free, 2 Doom, 3 Fixed Target, 5 Apex Camera, 6 Fixed Camera, 0x65 Computed Normal,
+   0x68 Failure Visibility, 0x69 Failure Vis (No cut). Seen in play: Doom = Look mode, Fixed Target = dialogue,
+   Computed Normal flickers with Normal. Not yet seen in a cutscene: the log lines below ("camera watch") record
+   what changes when one plays, so the rule can be tuned. See docs/research/08-cutscene-research.md. */
+#define SET_CAM_STATE 0x98u
+static const char *cam_state_name(int32_t m)
+{
+    switch (m) {
+    case 0: return "Normal";
+    case 1: return "Free";
+    case 2: return "Doom";
+    case 3: return "Fixed Target";
+    case 5: return "Apex Camera";
+    case 6: return "Fixed Camera";
+    case 0x65: return "Computed Normal";
+    case 0x68: return "Failure Visibility";
+    case 0x69: return "Failure Vis (No cut)";
+    default: return "unknown";
+    }
+}
+
+/* the states in which the player steers the camera (gameplay); any other is the game's own scripted shot */
+static int cam_state_is_play(int32_t m) { return m == 0 || m == 2 || m == 0x65 || m == 0x68 || m == 0x69; }
+
+/* Research aid, always on and cheap: logs when the camera's state words, its target object or the camera
+   data block's flag words change (at most 30 lines per 5 s), so the first real cutscene shows its signature. */
+static uint32_t g_cw_last[8];
+static int g_cw_have;
+static unsigned g_cw_lines;
+static DWORD g_cw_t0;
+static void cine_watch(uintptr_t set1, uintptr_t data, uintptr_t target)
+{
+    if (!mem_ok(set1 + 0x90, 0x14, READ_FLAGS) || !mem_ok(data + 0xC4, 8, READ_FLAGS))
+        return;
+    uint32_t v[8];
+    v[0] = *(volatile uint32_t *)(set1 + 0x90);
+    v[1] = *(volatile uint32_t *)(set1 + 0x94);
+    v[2] = *(volatile uint32_t *)(set1 + SET_CAM_STATE);
+    v[3] = *(volatile uint32_t *)(set1 + 0x9C);
+    v[4] = *(volatile uint32_t *)(set1 + 0xA0);
+    v[5] = (uint32_t)target;
+    v[6] = *(volatile uint32_t *)(data + 0xC4); /* two flag words, +0xC4 and +0xC6 */
+    v[7] = *(volatile uint16_t *)(data + 0xC8);
+    DWORD now = GetTickCount();
+    if (now - g_cw_t0 >= 5000) {
+        g_cw_t0 = now;
+        g_cw_lines = 0;
+    }
+    if (g_cw_have && memcmp(v, g_cw_last, sizeof v) != 0 && g_cw_lines < 30) {
+        g_cw_lines++;
+        tlog("camera watch: state %ld (%s), set+0x90 %08lX, +0x94 %08lX, +0x9C %08lX, +0xA0 %08lX, target %08lX%s, "
+             "data+0xC4 %08lX, +0xC8 %04lX",
+             (long)(int32_t)v[2], cam_state_name((int32_t)v[2]), (unsigned long)v[0], (unsigned long)v[1],
+             (unsigned long)v[3], (unsigned long)v[4], (unsigned long)v[5], v[5] != g_cw_last[5] ? " (changed)" : "",
+             (unsigned long)v[6], (unsigned long)v[7]);
+    }
+    memcpy(g_cw_last, v, sizeof v);
+    g_cw_have = 1;
+}
+
+/* 1 while the mouse camera stands aside for a cutscene or scripted camera (PauseInCutscenes): nothing is
+   written to the game's camera, the drawn view is the game's own, and the mouse is ignored. It resumes 0.3 s
+   after the camera is back in a gameplay state; the next mouse move then takes over from where the game's
+   camera is, so there is no jump. */
+static int cine_check(uintptr_t set1, uintptr_t data, uintptr_t target)
+{
+    cine_watch(set1, data, target);
+    int32_t m = 0;
+    int scripted = 0;
+    if (cfg.cine_pause && mem_ok(set1 + SET_CAM_STATE, 4, READ_FLAGS)) {
+        m = *(volatile int32_t *)(set1 + SET_CAM_STATE);
+        scripted = !cam_state_is_play(m);
+    }
+    DWORD now = GetTickCount();
+    if (scripted) {
+        S->cine_clear_tick = 0;
+        if (!S->in_cine) {
+            S->in_cine = 1;
+            g_active = 0;
+            g_tilt = 0.0;
+            g_omega = 0.0;
+            S->have_piv = 0;
+            S->in_look = 0;
+            look_keys_on();
+            tlog("camera state %ld (%s): cutscene or scripted camera, mouse camera paused", (long)m,
+                 cam_state_name(m));
+        }
+        return 1;
+    }
+    if (!S->in_cine)
+        return 0;
+    if (!S->cine_clear_tick)
+        S->cine_clear_tick = now ? now : 1;
+    if (now - S->cine_clear_tick < 300)
+        return 1;
+    S->in_cine = 0;
+    S->cine_clear_tick = 0;
+    S->have_piv = 0;
+    g_last_dx_tick = S->last_move_tick = now;
+    tlog("camera state %ld (%s): mouse camera resumes at the next mouse move", (long)m, cam_state_name(m));
+    return 0;
+}
+
 static void on_mouse_frame(LONG dx, LONG dy)
 {
     g_polls++;
@@ -569,6 +683,9 @@ static void on_mouse_frame(LONG dx, LONG dy)
         S->in_look = 0;
         look_keys_on();
     }
+
+    if (cine_check(set1, data, target))
+        return; /* cutscene or scripted camera: the game's camera, untouched */
 
     /* Look mode (first person): the game's camera, turned by the mouse through Ed (MouseLook). (A
        camera-near-Ed distance check alone was tried and removed: it fired falsely when collisions pulled the
@@ -1032,7 +1149,7 @@ static void build_direct_view(uint8_t *view, uintptr_t set1, uintptr_t cam_m, ui
 
 static void apply_tilt(uint8_t *view)
 {
-    if (!g_enabled_rt)
+    if (!g_enabled_rt || S->in_cine)
         return;
 
     int ok = 1;
@@ -1364,6 +1481,7 @@ static int camera_init(void *state)
          cfg.direct_camera, cfg.cam_distance, cfg.base_pitch_deg, cfg.follow_xy_s, cfg.follow_z_s,
          cfg.dist_return_s, cfg.dist_hold_s, cfg.follow_max_lag, cfg.glide_max_dps, cfg.camera_collision,
          cfg.game_collision);
+    tlog("camera cutscenes: PauseInCutscenes %d", cfg.cine_pause);
     tlog("camera look: MouseLook %d, LookSensitivity %.3f, look pitch %.0f..%.0f deg, LookSetsCamera %d, LookKeys %d",
          cfg.mouse_look, cfg.look_sens_deg, cfg.look_pitch_min_deg, cfg.look_pitch_max_deg, cfg.look_sets_camera,
          cfg.look_keys);
