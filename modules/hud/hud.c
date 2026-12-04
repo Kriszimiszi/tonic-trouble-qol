@@ -72,8 +72,14 @@ static const uint8_t SIG_TEXT_LETTER[] = {0x8B, 0x44, 0x24, 0x08, 0x56, 0x50, 0x
    height, +4 width, +0x24/+0x28/+0x2C/+0x30 top/bottom/left/right in pixels). It spans 5-95 % of the screen.
    Just before the box, the game asks 0x445AE0(box material, &out) whether to draw it; right after, it passes
    the same edges to 0x43EFD0 for what follows. So the box is narrowed to the text by changing the left/right
-   edges after 0x445AE0 and putting them back at 0x43EFD0. The text is the glyphs drawn into ADDR_TEXT_VP. */
+   edges after 0x445AE0 and putting them back at 0x43EFD0. The text is the glyphs the letter routine draws while
+   one of the game's two dialogue routines runs: 0x418590 draws its text into the text viewport, 0x418D90 (word-
+   wrapped text) into the full-screen one; both draw the box the same way. */
 #define ADDR_TEXT_VP     0x8C03ACu
+#define ADDR_DIALOG_A    0x418590u
+static const uint8_t SIG_DIALOG_A[] = {0xA1, 0x34, 0xD6, 0x4E, 0x00, 0x83, 0xEC, 0x6C};
+#define ADDR_DIALOG_B    0x418D90u
+static const uint8_t SIG_DIALOG_B[] = {0xA1, 0x2C, 0x46, 0x8A, 0x00, 0x81, 0xEC, 0x84, 0x00, 0x00, 0x00};
 #define ADDR_BOX_MAT     0x4ED63Cu /* -> the box's material */
 #define ADDR_BOX_QUERY   0x445AE0u
 static const uint8_t SIG_BOX_QUERY[] = {0x8B, 0x44, 0x24, 0x04, 0x8B, 0x48, 0x48};
@@ -100,6 +106,7 @@ static int g_text_n;
 static int g_box_narrowed;
 static int32_t g_box_left, g_box_right, g_box_new_left, g_box_new_right;
 static int g_box_logged;
+static int g_in_dialog; /* inside one of the dialogue routines */
 
 /* Screen x (pixels) of the object being sent to viewport attributes `attr`; 0 = can't tell. */
 static int object_screen_x(uintptr_t attr, double *px)
@@ -140,10 +147,16 @@ static void box_restore(void)
 /* The game is about to draw the dialogue box (if *out comes back non-zero): fit its edges to the text. */
 static void box_fit(uint32_t *out)
 {
-    box_restore();
+    if (g_box_narrowed)
+        return; /* the box drawing itself asks again (0x446500 -> 0x445BC0): keep the narrowed edges */
     int n = g_text_n;
     double lo = g_text_min, hi = g_text_max;
     g_text_n = 0;
+    if (g_box_logged < 3 && (!n || !mem_ok((uintptr_t)out, 4, READ_FLAGS) || !*out)) {
+        g_box_logged++;
+        tlog("hud: dialogue box left as it is (%d glyphs seen, draw %d)", n,
+             mem_ok((uintptr_t)out, 4, READ_FLAGS) ? (int)*out : -1);
+    }
     if (!n || !mem_ok((uintptr_t)out, 4, READ_FLAGS) || !*out)
         return;
     volatile int32_t *vp = (volatile int32_t *)ADDR_TEXT_VP;
@@ -301,6 +314,12 @@ static int hud_hook(uint32_t addr, uint32_t *args, game_fn_t orig, uint32_t *ret
         g_in_text--;
         return 1;
     }
+    if (addr == ADDR_DIALOG_A || addr == ADDR_DIALOG_B) {
+        g_in_dialog++;
+        *ret = orig(args[0], args[1], args[2], args[3]);
+        g_in_dialog--;
+        return 1;
+    }
     if (addr == ADDR_BOX_QUERY) {
         int okm = 1;
         if (!cfg.fit_box || args[0] != rd32(ADDR_BOX_MAT, &okm) || !okm)
@@ -319,9 +338,9 @@ static int hud_hook(uint32_t addr, uint32_t *args, game_fn_t orig, uint32_t *ret
     }
     if (addr != ADDR_SEND_OBJECT)
         return 0;
-    if (cfg.fit_box && args[0] == ADDR_TEXT_VP) { /* a glyph of the dialogue text */
+    if (cfg.fit_box && g_in_dialog > 0 && g_in_text > 0) { /* a glyph of the dialogue text */
         double px;
-        if (object_screen_x(ADDR_TEXT_VP, &px)) {
+        if (object_screen_x(args[0], &px)) {
             if (!g_text_n || px < g_text_min)
                 g_text_min = px;
             if (!g_text_n || px > g_text_max)
@@ -480,6 +499,7 @@ static int hud_init(void *state)
     g_text_n = 0;
     g_box_narrowed = 0;
     g_box_logged = 0;
+    g_in_dialog = 0;
     g_logged = 0;
     g_frames = 0;
     g_in_text = 0;
@@ -492,7 +512,9 @@ static int hud_init(void *state)
     if (!game_hook(ADDR_TEXT_LETTER, SIG_TEXT_LETTER, sizeof SIG_TEXT_LETTER, 6))
         tlog("hud: the game's letter drawing code is not as expected; menu text past the middle may move");
     if (cfg.fit_box && !(game_hook(ADDR_BOX_QUERY, SIG_BOX_QUERY, sizeof SIG_BOX_QUERY, 7) &&
-                         game_hook(ADDR_BOX_EDGES, SIG_BOX_EDGES, sizeof SIG_BOX_EDGES, 8))) {
+                         game_hook(ADDR_BOX_EDGES, SIG_BOX_EDGES, sizeof SIG_BOX_EDGES, 8) &&
+                         game_hook(ADDR_DIALOG_A, SIG_DIALOG_A, sizeof SIG_DIALOG_A, 5) &&
+                         game_hook(ADDR_DIALOG_B, SIG_DIALOG_B, sizeof SIG_DIALOG_B, 5))) {
         tlog("hud: the game's dialogue box code is not as expected; box left full width");
         cfg.fit_box = 0;
     }
