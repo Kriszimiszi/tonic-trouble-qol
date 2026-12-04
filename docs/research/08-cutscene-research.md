@@ -56,7 +56,8 @@ Findings behind `PauseInCutscenes` in the camera module (`cine_check` in `module
 - `+0x9C`: always 1. `+0xA0`: `0xFF`, or `0x27` in Look.
 
 ## What the mod does
-- **It pauses when the camera's target is not Ed (`[0x8BD7B4]`)**, the signal seen in the cutscene.
+- **It pauses when the camera's target is not Ed (`[0x8BD7B4]`) and the camera is in a scripted shot:** the state is not Normal / Computed Normal, or bit `0x04000000` of `+0x90` is set. Both cutscenes seen so far matched one of these from their first frame.
+- **A target other than Ed alone is not a cutscene.** Standing on some platforms, the game's Normal camera turns to another object for as long as Ed stands there (state 0, `+0x90` = `0x80000001`, `+0x94` the usual play flags) while the player still steers Ed. The mouse camera then keeps turning around Ed (`cam_focus`), not around that object, and logs `game camera looks at ... (not a cutscene)`.
 - It treats states 0, 2, 3, 0x65, 0x68 and 0x69 as gameplay. Any other state (1, 5, 6 or an unknown value) also pauses the mouse camera: no writes to the game's camera, the game's own view is drawn, and mouse movement is ignored.
 - It resumes 0.3 s after the state is back to a gameplay one. The next mouse move then takes over from where the game's camera is, so the view does not jump.
 - Dialogue (Fixed Target) therefore keeps the mouse camera, as before this feature.

@@ -97,7 +97,7 @@ Each feature has its own section, with `Enabled=0` to switch it off.
 | `InstantTurn` | 1 | Older mode only: the drawn view turns with the mouse at once, while the game camera glides after it |
 | `LeadSeconds` | 0.25 | Older mode only: how far ahead the camera aims while you turn, to cancel the game's ~0.3 s camera smoothing |
 | `BehindAngleDeg` | 98.6 | Calibration: where "behind Ed" is relative to his facing |
-| `PauseInCutscenes` | 1 | 1 = the mouse camera pauses during cutscenes and scripted camera shots (the game's camera looks at someone other than Ed, or is in a state never used in play) and takes over again at the next mouse move afterwards |
+| `PauseInCutscenes` | 1 | 1 = the mouse camera pauses during cutscenes and scripted camera shots (the game's camera turns to someone other than Ed for a scripted shot, or is in a state never used in play) and takes over again at the next mouse move afterwards |
 | `MouseLook` | 1 | 1 = in Look mode (first person) the mouse turns Ed and tilts the view. `InvertX` / `InvertY` apply |
 | `LookSensitivity` | same as `Sensitivity` | Degrees per mouse count in Look mode, both directions |
 | `LookPitchMinDeg` / `LookPitchMaxDeg` | -80 / 80 | Up/down limits of the Look view (negative = down). The game's own keys reach about -79 / +71 |

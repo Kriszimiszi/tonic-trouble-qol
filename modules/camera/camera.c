@@ -648,8 +648,13 @@ static int cine_check(uintptr_t set1, uintptr_t data, uintptr_t target)
     if (cfg.cine_pause && mem_ok(set1 + SET_CAM_STATE, 4, READ_FLAGS)) {
         m = *(volatile int32_t *)(set1 + SET_CAM_STATE);
         scripted = !cam_state_is_play(m);
-        if (ok && player && target && target != player)
-            scripted = 2; /* the camera looks at someone other than Ed */
+        /* The camera looks at someone other than Ed. That alone is not a cutscene: standing on some platforms
+           the game's Normal camera turns to another object while the player still steers Ed (seen: state 0,
+           set+0x90 0x80000001, for as long as Ed stands there). Cutscenes seen so far turn the target away
+           with the state already scripted (3) or with bit 0x04000000 of set+0x90 set, then go to state 3. */
+        if (ok && player && target && target != player && mem_ok(set1 + 0x90, 4, READ_FLAGS) &&
+            ((m != 0 && m != 0x65) || (*(volatile uint32_t *)(set1 + 0x90) & 0x04000000u)))
+            scripted = 2;
     }
     DWORD now = GetTickCount();
     if (scripted) {
@@ -679,6 +684,19 @@ static int cine_check(uintptr_t set1, uintptr_t data, uintptr_t target)
     g_last_dx_tick = S->last_move_tick = now;
     tlog("camera state %ld (%s): mouse camera resumes at the next mouse move", (long)m, cam_state_name(m));
     return 0;
+}
+
+/* The object the mouse camera turns around: Ed ([ADDR_PLAYER]), even when the game's own camera looks at
+   something else outside a cutscene (some platforms). Falls back to the game camera's target. */
+static int g_focus_other; /* logged once per change */
+static uintptr_t cam_focus(uintptr_t target)
+{
+    int ok = 1;
+    uintptr_t player = rd32(ADDR_PLAYER, &ok);
+    uintptr_t pm = player ? rd32(player + 0x24, &ok) : 0;
+    if (!ok || !player || !mem_ok(pm + 4, 20, READ_FLAGS))
+        return target;
+    return player;
 }
 
 static void on_mouse_frame(LONG dx, LONG dy)
@@ -745,6 +763,19 @@ static void on_mouse_frame(LONG dx, LONG dy)
 
     if (cine_check(set1, data, target))
         return; /* cutscene or scripted camera: the game's camera, untouched */
+    {
+        uintptr_t f = cam_focus(target);
+        int other = f != target;
+        if (other != g_focus_other) {
+            g_focus_other = other;
+            tlog(other ? "game camera looks at %08X (not a cutscene): mouse camera keeps turning around Ed"
+                       : "game camera looks at Ed again (%08X)", (unsigned)target);
+        }
+        if (other) {
+            target = f;
+            tgt_m = rd32(target + 0x24, &ok);
+        }
+    }
 
     /* Look mode (first person): the game's camera, turned by the mouse through Ed (MouseLook). (A
        camera-near-Ed distance check alone was tried and removed: it fired falsely when collisions pulled the
@@ -1509,7 +1540,7 @@ static void apply_tilt(uint8_t *view)
     uintptr_t actor = rd32(cam + 0x04, &ok);
     uintptr_t data = rd32(actor + 0x10, &ok);
     uintptr_t set1 = rd32(data + 0x04, &ok);
-    uintptr_t target = rd32(data + 0x10, &ok);
+    uintptr_t target = cam_focus(rd32(data + 0x10, &ok));
     uintptr_t cam_m = rd32(cam + 0x24, &ok);
     uintptr_t tgt_m = rd32(target + 0x24, &ok);
     if (!ok || !mem_ok(cam_m, 0x58, READ_FLAGS) || !mem_ok(tgt_m + 4, 12, READ_FLAGS) ||
