@@ -1,47 +1,55 @@
 # Tonic Trouble QoL
 
-Quality-of-life mod for the 1999 PC game **Tonic Trouble**, built from modules. The first module is a modern mouse camera; more (movement, GUI) are planned.
+Quality-of-life mod for the 1999 PC game **Tonic Trouble**.
 
 Supported: the English retail PC version (`TonicTrouble.exe` SHA256 `37631F2F…`, image base `0x400000`) running with [Tonic Trouble Fix](https://github.com/RibShark/TonicTroubleFix) 1.0.0. The mod contains only original code and no game files; you need your own copy of the game.
 
-## Modules
+## Features
 
-### Camera (`[Camera]`)
-- **Mouse look:** moving the mouse turns the camera around Ed and tilts it up and down, at once and without smoothing.
-- **Direct camera:** the mod builds the view itself, like a modern third-person game. The camera follows Ed through a light spring, at a fixed distance.
-- **Stops at walls:** each frame the game's own camera collision sphere is swept, with the game's own collision routine, from the point the camera looks at out to where the camera should be. The camera stops where it first touches something, floors included, so you can look up from low down.
-- **Controls follow the view:** the view's direction is copied into the game's camera, so Ed runs where you look, even right after a big turn.
-- **Returns behind Ed when idle:** leave the mouse alone for `ReturnDelaySeconds` and the camera glides back behind Ed at the default height, once, until you move the mouse again. Your Camera Angle and Look keys keep working.
-- **Mouse look in Look mode:** while Look (first person) is held, the mouse turns Ed left and right, and the view follows him as it does with the movement keys. It also tilts the view up and down. The movement keys no longer move the view while you look (`LookKeys`). When you let go after turning, the camera comes back behind the direction you were looking (`LookSetsCamera`).
-- **F8** switches the mouse camera on or off while you play.
+### Camera
+- **Fully overhauled camera controls** with full mouse support: turn and tilt the camera around Ed with the mouse, instantly, like a modern third-person game.
+- **New camera collision:** the camera no longer clips through walls or swings through Ed. It stops at walls, floors and ceilings, so you can also look up from low down.
+- **Ed runs where you look,** even right after a quick turn.
+- **Auto-return:** leave the mouse alone for a moment and the camera glides back behind Ed.
+- **Mouse look in first person (Look mode):** the mouse turns Ed and tilts the view; when you let go, the camera picks up the direction you were looking.
+- **Cutscenes are left alone:** the mouse camera pauses during cutscenes and scripted camera shots.
+- **F8** switches the mouse camera on or off at any time.
 
-### Controls (`[Controls]`)
-- **Mouse buttons in the Controls menu:** the left, right and middle mouse buttons can be bound to the game's actions in its own Controls menu, like keys: choose an action, then click (for example right click for Look, left click to attack). The menu shows them as `L Mouse` / `R Mouse` / `M Mouse`. The left click that chose the action is never taken as its binding: let go, then click. Clicking in the menus works as before; pressing a key there later puts the action back on a key.
-- The game's input engine reads the mouse button itself; the mod only lets its menu, its key names and its options file handle it.
-- **Saving:** `Current.cfg` keeps the key each mouse-bound action had before, so it stays valid without the mod. The mouse bindings are kept in `TTQoL-controls.ini` in the game folder, written whenever the game saves its controls.
-- **Scroll dialogue with the movement keys:** the keys that move Ed forward and back also scroll the dialogue text, not only the arrow keys.
+### Controls
+- **Improved key bindings:** mouse buttons can now be bound in the game's own Controls menu, just like keys (for example right click for Look, left click to attack).
+- **Your controls stay safe:** your saved controls still work if you remove the mod.
 
-### Menu (`[Menu]`)
-- **Scroll arrows on the Load Save screen:** the save's name is shown as `( NAME )`, with yellow, wobbling arrows and the name standing still, so it's clear that Left and Right switch between saves. (The menu font has no `<`; its `(` and `)` look like arrows.) Only the text on screen changes; the saves and their names are untouched.
+### Menu
+- **Improved menu clarity:** on the Load Save screen, arrows around the save's name show that Left and Right switch between saves.
 
-### HUD (`[HUD]`)
-On a screen wider than 4:3, Tonic Trouble Fix widens the view, but the HUD keeps its 4:3 places and sits pulled in from the sides. This module moves each HUD object out by the width the screen gained, so it keeps its distance from its own edge at any resolution. Sizes don't change, and at 4:3 nothing moves. Menus, dialogue text and other text that spans the middle of the screen are left as they are. The dialogue box is narrowed to the width of its text.
+### Dialogue
+- **Dialogue box fixes:** clearer dialogue boxes that fit their text instead of spanning the whole screen.
+- **Better dialogue behaviour:** scroll the text with the movement keys, not only the arrow keys, and the button that closes a dialogue no longer also makes Ed jump.
+
+### Widescreen HUD
+- **HUD in the corners on wide screens:** the HUD sits at the screen's edges instead of being pulled in toward the middle. Sizes stay the same, and 4:3 is unchanged.
+
+Every feature can be switched off or tuned in `TTQoL.ini` (see [Settings](#settings-ttqolini)).
 
 ## Install
-Copy `build\winmm.dll`, `build\TTQoL.dll` and `TTQoL.ini` into the game folder (for example `C:\Ubisoft\Ed`), then start the game. No game files are changed.
+1. Install Tonic Trouble (the English retail PC version) from your own copy of the game.
+2. Install [Tonic Trouble Fix](https://github.com/RibShark/TonicTroubleFix) 1.0.0 into the game folder, following its instructions.
+3. Get the mod's files: either download `winmm.dll`, `TTQoL.dll` and `TTQoL.ini` from this project's Releases page, or build them yourself (see [Build](#build); the DLLs end up in `build\`, and `TTQoL.ini` is in the repo's root).
+4. Copy `winmm.dll`, `TTQoL.dll` and `TTQoL.ini` into the game folder (by default `C:\Ubisoft\Ed`).
+5. Start the game. No game files are changed.
 
 ## Remove
 Delete `winmm.dll` and `TTQoL.dll` (and optionally `TTQoL.ini` and `TTQoL.log`) from the game folder.
 
 ## Changing things while the game runs (hot reload)
-`winmm.dll` is a small loader that stays loaded. Everything else is in `TTQoL.dll`. When `TTQoL.dll` or `TTQoL.ini` in the game folder changes, the loader loads a fresh copy (`TTQoL.liveN.dll`, cleaned up automatically) within about a second, between two frames, and every module's state carries over. So:
+`winmm.dll` is a small loader that stays loaded. Everything else is in `TTQoL.dll`. When `TTQoL.dll` or `TTQoL.ini` in the game folder changes, the loader loads a fresh copy (`TTQoL.liveN.dll`, cleaned up automatically) within about a second, between two frames, and the mod's state carries over. So:
 - **Settings:** edit `TTQoL.ini` in the game folder and save.
 - **Code changes:** `.\build.ps1 -Toolchain <llvm-mingw> -Deploy` builds and copies the core in.
 - **Loader changes** (`loader\`, `include\`) need a game restart.
 - `TTQoL.log` records each reload (`core loaded (files changed)`). A broken or mismatched core is refused, and the previous one keeps running.
 
 ## Settings (`TTQoL.ini`)
-Each module has its own section, with `Enabled=0` to switch it off.
+Each feature has its own section, with `Enabled=0` to switch it off.
 
 ### `[General]`
 | Setting | Default | Meaning |
@@ -52,7 +60,7 @@ Each module has its own section, with `Enabled=0` to switch it off.
 ### `[Camera]`
 | Setting | Default | Meaning |
 |---|---|---|
-| `Enabled` | 1 | 0 switches the camera module off |
+| `Enabled` | 1 | 0 switches the camera feature off |
 | `Sensitivity` | 0.15 | Degrees of camera turn per mouse count |
 | `InvertX` | 0 | 1 flips the left/right direction |
 | `ToggleKey` | 119 (F8) | Windows virtual-key code for on/off |
@@ -91,7 +99,7 @@ Each module has its own section, with `Enabled=0` to switch it off.
 ### `[Controls]`
 | Setting | Default | Meaning |
 |---|---|---|
-| `Enabled` | 1 | 0 switches the Controls module off (mouse-bound actions then fall back to their earlier keys) |
+| `Enabled` | 1 | 0 switches the Controls feature off (mouse-bound actions then fall back to their earlier keys) |
 | `LeftMouse` | 1 | 1 = the left mouse button can be bound too (let go of the click that chose the action, then click). 0 = never; an action on it goes back to its earlier key |
 | `ScrollWithMoveKeys` | 1 | 1 = the keys that move Ed forward / back also scroll the dialogue text (the arrow keys still do) |
 | `NoJumpOnDialogueClose` | 1 | 1 = the jump key or button that closes a dialogue doesn't also make Ed jump; let it go, then jump |
@@ -99,13 +107,13 @@ Each module has its own section, with `Enabled=0` to switch it off.
 ### `[Menu]`
 | Setting | Default | Meaning |
 |---|---|---|
-| `Enabled` | 1 | 0 switches the Menu module off |
+| `Enabled` | 1 | 0 switches the Menu feature off |
 | `SaveArrows` | 1 | 1 = the Load Save screen shows the save's name as `( NAME )` with yellow, wobbling arrows and a still name, a hint that Left / Right switch saves. Display only; a name too long for the box is shown as before |
 
 ### `[HUD]`
 | Setting | Default | Meaning |
 |---|---|---|
-| `Enabled` | 1 | 0 switches the HUD module off (the HUD as the game draws it) |
+| `Enabled` | 1 | 0 switches the HUD feature off (the HUD as the game draws it) |
 | `CenterZone` | 0.35 | HUD objects this close to the middle (fraction of the half-width, in the 4:3 layout) are not moved |
 | `EdgeInset` | 2 | Pulls the moved HUD back in from the screen's edges, in percent of the screen width. 0 = all the way out (the 4:3 distance from the edge); it never goes further in than the game's own place |
 | `FitDialogueBox` | 1 | 1 = the dialogue box is only as wide as its text, and only as tall as short text (never taller than the game's box). 0 = the game's box, 90 % of the screen width |
