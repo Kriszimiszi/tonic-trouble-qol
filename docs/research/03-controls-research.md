@@ -62,7 +62,8 @@ Also checked:
 
 ## 4. Design of the Controls module
 
-- **In play, a mouse binding is the game's own keyword pair `{F020, button}`** in the action (right 4, middle 5). Nothing is injected; the engine reads the mouse itself. Left is not offered, since the menus may use it.
+- **In play, a mouse binding is the game's own keyword pair `{F020, button}`** in the action (left 3, right 4, middle 5). Nothing is injected; the engine reads the mouse itself.
+- **Left button (added later, `LeftMouse`):** the menus click through their own action `MenuLeftMouseButton` (`{F020, 3}`), which a binding leaves alone, so menu clicking is unaffected. The only clash is inside the Controls menu: if the menu starts its "press a key" wait on the same frame as the click that chose the entry, that click would become the binding. So a left click binds only once the button has been seen up at an earlier call of the same wait (a new wait = another action, or no call for 250 ms).
 - **Menu (`0x44A240`):** if the action is on a mouse button, the module hands the game its earlier key for the call, so the game's code works as usual. If the game binds a key, that wins. Otherwise a right or middle click this frame binds that button, with the game's own clash handling for mode 1 (swap) and mode 2 (refuse).
 - **Name (`0x44A470`):** `R Mouse` / `M Mouse` (7 characters, within the game's longest names).
 - **Save and load (`0x44A790` / `0x44A8D0`):** for the call, each mouse binding is turned back into its earlier key (the *fallback*). `Current.cfg` therefore always has the layout the game expects, and still works if the mod is removed (the action is then on its old key).
@@ -96,6 +97,7 @@ Also checked:
 ## Open questions
 
 1. Loading at the next game start (`0x44A8D0` with a mouse binding present) and the middle button have not been tried in the game yet.
-2. Is `OtherMouseButton` (6) the fourth button? It would allow binding the side buttons.
-3. Does a right click also do something in the menus (`MenuRightMouseButton`) that would clash while choosing a binding?
-4. `BT_Camera_Look` starts with "not" of a null action pointer. Probably an action this build doesn't have; it appears to count as off.
+2. Left button bound to an action used in play (e.g. attack): does the click that closes a menu or a dialogue also fire it once on return, as the jump key did on closing a dialogue? Untested.
+3. Is `OtherMouseButton` (6) the fourth button? It would allow binding the side buttons.
+4. Does a right click also do something in the menus (`MenuRightMouseButton`) that would clash while choosing a binding?
+5. `BT_Camera_Look` starts with "not" of a null action pointer. Probably an action this build doesn't have; it appears to count as off.

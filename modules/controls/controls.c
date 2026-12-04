@@ -1,13 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * Controls module of the Tonic Trouble QoL mod: the right and middle mouse buttons can be bound in the game's
- * own Controls menu, like keys (for example right click for Look).
+ * Controls module of the Tonic Trouble QoL mod: the left, right and middle mouse buttons can be bound in the
+ * game's own Controls menu, like keys (for example right click for Look, left click to attack).
  *
  * The game's input engine already understands mouse buttons: an action that is one key is the keyword pair
  * {KeyPressed, key}, and {MousePressed, button} has the same size (the game's own menu actions use it).
  * Its Controls menu, its key names and its Current.cfg only know keys, so this module
  *  - lets the menu's "press a key" wait also take a mouse button, and writes {MousePressed, button};
  *  - names that binding in the menu ("R Mouse");
+ *  - takes a left click only once the button has been let go since the wait began, so the click that chose the
+ *    action in the menu is not taken as its binding (LeftMouse=0: the left button is never bound);
  *  - while the game saves or loads Current.cfg, turns each mouse binding back into the key the action had
  *    before, so the file stays exactly what the game expects (and still works without the mod). The mouse
  *    bindings themselves are kept next to it in TTQoL-controls.ini, written whenever the game saves.
@@ -57,7 +59,9 @@ static const uint8_t SIG_BOX_QUERY[] = {0x8B, 0x44, 0x24, 0x04, 0x8B, 0x48, 0x48
 #define JUMP_HOLD_MS 150 /* a box drawn this recently counts as still open (the game draws it every frame) */
 
 /* bindable buttons: index in DIMOUSESTATE.rgbButtons, the game's button code, the name shown in the menu
-   (the game's own key names are at most 9 characters). The left button is left to the menus. */
+   (the game's own key names are at most 9 characters). Left comes last so the bits of the others stay as they
+   were in the state slice. The menus keep their own left-click action (MenuLeftMouseButton), so a left binding
+   only adds an action that also follows the button. */
 static const struct {
     int di;
     uint16_t code;
@@ -65,7 +69,9 @@ static const struct {
 } BUTTONS[] = {
     {1, 4, "R Mouse"},
     {2, 5, "M Mouse"},
+    {0, 3, "L Mouse"},
 };
+#define CODE_LEFT 3
 #define NBUTTONS (int)(sizeof BUTTONS / sizeof BUTTONS[0])
 
 #define FILE_NAME    "TTQoL-controls.ini"
@@ -117,6 +123,13 @@ static void state_ready(void)
 static int g_scroll_keys; /* ScrollWithMoveKeys */
 static int g_no_dial_jump; /* NoJumpOnDialogueClose */
 static DWORD g_box_tick;   /* when the dialogue box was last drawn; 0 = not since loading */
+static int g_left;         /* LeftMouse: the left button can be bound */
+/* the menu's current "press a key" wait: its action, when it last asked, and whether the left button has been seen
+   up since it began (only then is a left click a binding, not the click that chose the action) */
+static uintptr_t g_wait_action;
+static DWORD g_wait_tick;
+static int g_left_armed;
+#define WAIT_GAP_MS 250 /* the menu asks every frame; a longer gap means a new wait */
 
 /* ------------------------------------------------------------------ */
 /* the game's action table                                              */
@@ -185,6 +198,9 @@ static const char *button_name(uint16_t code)
     return NULL;
 }
 
+/* a button this module binds: named, and the left one only with LeftMouse */
+static int bindable(uint16_t code) { return button_name(code) && (code != CODE_LEFT || g_left); }
+
 static int find(uintptr_t a)
 {
     for (uint32_t i = 0; i < S->n; i++)
@@ -216,7 +232,12 @@ static void to_mouse(void)
 {
     for (int i = 0; i < (int)S->n; i++) {
         volatile uint16_t *k = leaf(S->b[i].action);
-        if (k && k[0] == KW_KEY_PRESSED && k[4] == S->b[i].fallback)
+        if (!bindable(S->b[i].button)) { /* LeftMouse was switched off: back on its key */
+            if (k && k[0] == KW_MOUSE_PRESSED && k[4] == S->b[i].button)
+                set_leaf(k, KW_KEY_PRESSED, S->b[i].fallback);
+            tlog("controls: %s back on its key (LeftMouse=0)", config_name(S->b[i].action));
+            drop(i--);
+        } else if (k && k[0] == KW_KEY_PRESSED && k[4] == S->b[i].fallback)
             set_leaf(k, KW_MOUSE_PRESSED, S->b[i].button);
         else if (!k || k[0] != KW_MOUSE_PRESSED || k[4] != S->b[i].button) {
             tlog("controls: mouse binding of action %08lX dropped (changed by the game)", (unsigned long)S->b[i].action);
@@ -377,7 +398,11 @@ static int apply_file(void)
         volatile uint16_t *k = a ? leaf(a) : NULL;
         int on_key = k && k[0] == KW_KEY_PRESSED && k[4] == fallback;
         int on_button = k && k[0] == KW_MOUSE_PRESSED && k[4] == button;
-        if (!button_name((uint16_t)button) || !(on_key || on_button) || find(a) >= 0 || S->n >= MAX_BINDINGS) {
+        if (on_button && !bindable((uint16_t)button)) { /* LeftMouse=0: the action goes back on its key */
+            set_leaf(k, KW_KEY_PRESSED, (uint16_t)fallback);
+            on_button = 0;
+        }
+        if (!bindable((uint16_t)button) || !(on_key || on_button) || find(a) >= 0 || S->n >= MAX_BINDINGS) {
             tlog("controls: %s=%s not applied (action's key is now %u)", p, eq + 1, k ? k[4] : 0);
             *eq = '=';
             continue;
@@ -407,6 +432,17 @@ static uint32_t rebind(uint32_t *args, game_fn_t orig)
     if (i >= 0 && k[0] == KW_MOUSE_PRESSED)
         set_leaf(k, KW_KEY_PRESSED, S->b[i].fallback); /* the game's code only knows keys */
 
+    DWORD now = GetTickCount();
+    int left_held = (S->held >> (NBUTTONS - 1)) & 1;
+    if (a != g_wait_action || now - g_wait_tick > WAIT_GAP_MS) { /* a new wait */
+        g_wait_action = a;
+        g_left_armed = 0;
+    }
+    g_wait_tick = now;
+    int left_ok = g_left_armed; /* seen up at an earlier call of this wait */
+    if (!left_held)
+        g_left_armed = 1;
+
     uint32_t r = orig(args[0], args[1], args[2], args[3]);
     if ((r & 0xFF) == 1) { /* a key was pressed: the game bound it */
         if (i >= 0) {
@@ -418,7 +454,7 @@ static uint32_t rebind(uint32_t *args, game_fn_t orig)
 
     uint16_t code = 0;
     for (int j = 0; j < NBUTTONS && !code; j++)
-        if (S->pressed & (1u << j))
+        if ((S->pressed & (1u << j)) && bindable(BUTTONS[j].code) && (BUTTONS[j].code != CODE_LEFT || left_ok))
             code = BUTTONS[j].code;
     if (!code || !k || k[0] != KW_KEY_PRESSED || !config_name(a)) {
         if (i >= 0 && k)
@@ -539,6 +575,7 @@ static int controls_init(void *state)
     g_reset_pending = S->magic != STATE_MAGIC || S->size != sizeof *S;
     g_scroll_keys = ini_int(SECTION, "ScrollWithMoveKeys", 1);
     g_no_dial_jump = ini_int(SECTION, "NoJumpOnDialogueClose", 1);
+    g_left = ini_int(SECTION, "LeftMouse", 1);
     g_box_tick = GetTickCount() - JUMP_HOLD_MS - 1;
     if (g_no_dial_jump && !game_hook(ADDR_BOX_QUERY, SIG_BOX_QUERY, sizeof SIG_BOX_QUERY, 7)) {
         tlog("controls: the game's dialogue box code is not as expected; closing a dialogue may still jump");
@@ -553,9 +590,9 @@ static int controls_init(void *state)
         tlog("controls: the game's Controls menu code is not as expected; mouse buttons can't be bound");
         return 0;
     }
-    tlog("controls: right and middle mouse buttons can be bound in the game's Controls menu (%u bound now); "
-         "ScrollWithMoveKeys %d, NoJumpOnDialogueClose %d", g_reset_pending ? 0u : S->n, g_scroll_keys,
-         g_no_dial_jump);
+    tlog("controls: %s mouse buttons can be bound in the game's Controls menu (%u bound now); "
+         "ScrollWithMoveKeys %d, NoJumpOnDialogueClose %d", g_left ? "left, right and middle" : "right and middle",
+         g_reset_pending ? 0u : S->n, g_scroll_keys, g_no_dial_jump);
     return 1;
 }
 

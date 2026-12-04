@@ -16,7 +16,7 @@ Supported: the English retail PC version (`TonicTrouble.exe` SHA256 `37631F2F…
 - **F8** switches the mouse camera on or off while you play.
 
 ### Controls (`[Controls]`)
-- **Mouse buttons in the Controls menu:** the right and middle mouse buttons can be bound to the game's actions in its own Controls menu, like keys: choose an action, then click (for example right click for Look). The menu shows them as `R Mouse` / `M Mouse`; pressing a key there later puts the action back on a key.
+- **Mouse buttons in the Controls menu:** the left, right and middle mouse buttons can be bound to the game's actions in its own Controls menu, like keys: choose an action, then click (for example right click for Look, left click to attack). The menu shows them as `L Mouse` / `R Mouse` / `M Mouse`. The left click that chose the action is never taken as its binding: let go, then click. Clicking in the menus works as before; pressing a key there later puts the action back on a key.
 - The game's input engine reads the mouse button itself; the mod only lets its menu, its key names and its options file handle it.
 - **Saving:** `Current.cfg` keeps the key each mouse-bound action had before, so it stays valid without the mod. The mouse bindings are kept in `TTQoL-controls.ini` in the game folder, written whenever the game saves its controls.
 - **Scroll dialogue with the movement keys:** the keys that move Ed forward and back also scroll the dialogue text, not only the arrow keys.
@@ -92,6 +92,7 @@ Each module has its own section, with `Enabled=0` to switch it off.
 | Setting | Default | Meaning |
 |---|---|---|
 | `Enabled` | 1 | 0 switches the Controls module off (mouse-bound actions then fall back to their earlier keys) |
+| `LeftMouse` | 1 | 1 = the left mouse button can be bound too (let go of the click that chose the action, then click). 0 = never; an action on it goes back to its earlier key |
 | `ScrollWithMoveKeys` | 1 | 1 = the keys that move Ed forward / back also scroll the dialogue text (the arrow keys still do) |
 | `NoJumpOnDialogueClose` | 1 | 1 = the jump key or button that closes a dialogue doesn't also make Ed jump; let it go, then jump |
 

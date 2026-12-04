@@ -97,8 +97,28 @@ static int run(const char *path, const core_host *host, int expect_kept)
     ((unsigned char *)right)[13] = 0x80; /* rgbButtons[1] */
     uint32_t args[4] = {(uint32_t)(uintptr_t)g_action, 1, 0, 0};
     if (!expect_kept) {
+        long left[4] = {0, 0, 0, 0};
+        ((unsigned char *)left)[12] = 0x80; /* rgbButtons[0] */
         mouse(none, 1);
-        mouse(right, 1); /* right click while the menu waits for a key */
+        mouse(left, 1); /* the left click that chose the action starts the wait: not a binding */
+        if ((hook(ADDR_REBIND, args, fake_no_key) & 0xFF) == 1 || g_kw[0] != 0xF006) {
+            printf("FAIL: the menu click that started the wait was bound\n");
+            return 0;
+        }
+        mouse(none, 1);
+        hook(ADDR_REBIND, args, fake_no_key);
+        mouse(left, 1); /* let go, then a left click: bound */
+        if ((hook(ADDR_REBIND, args, fake_no_key) & 0xFF) != 1 || g_kw[0] != 0xF020 || g_kw[2] != 3) {
+            printf("FAIL: left click was not bound (keywords %X %X)\n", g_kw[0], g_kw[2]);
+            return 0;
+        }
+        const char *lname = (const char *)(uintptr_t)hook(ADDR_KEYNAME, args, fake_no_key);
+        if (!lname || strcmp(lname, "L Mouse") != 0) {
+            printf("FAIL: menu name of the left binding is %s\n", lname ? lname : "(null)");
+            return 0;
+        }
+        mouse(none, 1);
+        mouse(right, 1); /* right click while the menu waits for a key: replaces the left binding */
         if ((hook(ADDR_REBIND, args, fake_no_key) & 0xFF) != 1 || g_kw[0] != 0xF020 || g_kw[2] != 4) {
             printf("FAIL: right click was not bound (keywords %X %X)\n", g_kw[0], g_kw[2]);
             return 0;
