@@ -16,6 +16,7 @@ static const qol_module *const g_modules[] = {
     &controls_module,
     &menu_module,
     &hud_module,
+    &vehicle_module,
 };
 #define MODULE_COUNT (sizeof g_modules / sizeof g_modules[0])
 static int g_running[MODULE_COUNT];

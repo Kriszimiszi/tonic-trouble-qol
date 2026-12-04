@@ -27,6 +27,9 @@ Supported: the English retail PC version (`TonicTrouble.exe` SHA256 `37631F2F…
 - **Dialogue box fixes:** clearer dialogue boxes that fit their text instead of spanning the whole screen.
 - **Better dialogue behaviour:** scroll the text with the movement keys, not only the arrow keys, and the button that closes a dialogue no longer also makes Ed jump.
 
+### Flying platform
+- **Smooth steering:** the wooden flying platform Ed steers with his pogo stick turns the moment you press left / right, for as long as you hold the key, and stops when you let go. The game turns it in 30° steps that start half a second late.
+
 ### Widescreen HUD
 - **HUD in the corners on wide screens:** the HUD sits at the screen's edges instead of being pulled in toward the middle. Sizes stay the same, and 4:3 is unchanged.
 
@@ -130,6 +133,16 @@ Each feature has its own section, with `Enabled=0` to switch it off.
 | `DialogueBoxPadding` | 25 | Space between the dialogue text and the box's sides, in percent of the box's height |
 | `LogObjects` | 0 | Research aid: 1 = a moment after loading, log every HUD object of one frame and how far it is moved |
 
+### `[Vehicle]`
+| Setting | Default | Meaning |
+|---|---|---|
+| `Enabled` | 1 | 0 = the game's own steering of the flying platform |
+| `TurnSpeedDeg` | 90 | Turn speed in degrees per second while left / right is held (the game's own is about 80) |
+| `TurnEaseSeconds` | 0.12 | How quickly the turn speeds up and slows down (0 = instantly) |
+| `GameAnimations` | 1 | 1 = the game still sees left / right, so Ed plays his steering animations (the game's own turning is taken back). 0 = the keys are hidden from the game while steering |
+| `Vehicles` | `IVP_Plate_forme_nourrie` | Platforms this applies to: comma-separated starts of their names in the game's data. Empty = anything Ed steers |
+| `SteerStateFirst` / `SteerStateLast` | 188 / 196 | Research: Ed's animation states in which he steers. Leave as is |
+
 ## How it works
 - **Loader (`loader\`, built as `winmm.dll`).** A proxy: all 193 winmm functions jump straight to the real system `winmm.dll`, which is how the game loads the mod. A background thread waits until the copy-protected game has unpacked itself and checks byte signatures to confirm this exact exe. It then installs two hooks:
   - `GetDeviceState` on the game's DirectInput mouse, through the device's vtable, so no game code is patched;
@@ -148,8 +161,9 @@ Each feature has its own section, with `Enabled=0` to switch it off.
 | `modules\camera\` | The camera module |
 | `modules\controls\` | The Controls module (mouse buttons in the game's Controls menu) |
 | `modules\hud\` | The HUD module (HUD in the screen's corners on wide screens) |
+| `modules\vehicle\` | The Vehicle module (smooth steering of the flying platform) |
 | `tests\` | `core_test.c` loads the core twice, as a hot reload does, and checks that module state carries over, that a mismatched interface is refused, the Controls module's binding, menu name and save conversion on a fake action, and that it takes a binding back from `TTQoL-controls.ini` after losing its state. `proxy_test.c` checks that the proxy passes winmm calls through |
-| `docs\research\` | Research notes: the camera research brief, the memory map, and the controls, Look mode, Load Save menu, HUD, dialogue and cutscene (camera state) research |
+| `docs\research\` | Research notes: the camera research brief, the memory map, and the controls, Look mode, Load Save menu, HUD, dialogue, cutscene (camera state) and vehicle research |
 | `TTQoL.ini` | Settings template |
 
 ## Build

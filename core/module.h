@@ -47,5 +47,6 @@ extern const qol_module camera_module;
 extern const qol_module controls_module;
 extern const qol_module menu_module;
 extern const qol_module hud_module;
+extern const qol_module vehicle_module;
 
 #endif
