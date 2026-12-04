@@ -50,7 +50,7 @@ A modular quality-of-life mod for the 1999 PC game Tonic Trouble (English retail
   - Global matrix `[cam+0x24]`: the drawn pose. Local matrix `[cam+0x20]`: the pose the game's camera logic keeps. **Ed's movement keys follow the local matrix.**
   - Matrix block layout, 0x58 bytes: +0 type, +4 position, +0x10 3x3, +0x34 copy.
 - **Camera settings sets** `[[cam+4]+0x10] + 4 / + 0xC`: +0x2C aim height, +0x30 distance, +0x40 orbit target angle.
-- **Ed:** `[[[cam+4]+0x10]+0x10]`.
+- **Ed:** `[[[cam+4]+0x10]+0x10]`. His heading (radians) is at `[[Ed+4]+8] + 0x184`; writing it turns him, and in Look mode the view too (memory map section 9). Writing his matrices is undone the next frame.
 - **Render camera** `[0x4EADC4]`; view triplets are `(X, Z, -Y)` of the camera axes.
 - **The game camera is not a wall probe:**
   - it swings through Ed when he runs at it;

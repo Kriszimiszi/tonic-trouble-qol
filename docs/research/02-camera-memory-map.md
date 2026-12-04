@@ -114,6 +114,28 @@ Method: small Python scripts (not in the repo) that wrote a field at 100 Hz, wro
   - `0x44A470(action)`: the key's name for the menu (12-byte records `{code, name, name}` at `[0x93F20C]`); anything but `F006` / `F01A` returns garbage. The menu copies the text (`0x4CE9E0`, a strcpy).
   - `0x44A790(file)` / `0x44A8D0(file)`: write / read `Current.cfg` (encrypted on disk): per action its name, then 2 bytes for `F006`, 4 for `F01A`, nothing otherwise. The reader uses the action's keyword type at load time, so any other type would shift every later value.
 
+## 9. Look mode (first person) (2026-12-04, for mouse look)
+
+Found from read-only recordings while the Look key was held with the turn and up/down keys, a memory scan, and two one-off write tests (restored afterwards).
+- **Turning:** the left/right keys turn Ed himself at 100°/s. His dynamics block (`[[Ed+4]+8]`) holds the turn speed at `+0x168` (±1.7453 rad/s) and **his heading at `+0x184`**: radians, 0..2π, equal to the angle of his matrix's first row.
+- **The game rebuilds from the heading every frame.**
+  - Ed's matrices and the first-person view are rebuilt from it in the same frame. The view's yaw is the heading − 90°.
+  - Writing the heading turns Ed and the view at once, and it sticks. A value past 2π was also accepted.
+  - Writing Ed's matrices (local and global) or the camera's is undone the next frame.
+- **Up/down:**
+  - Each Look starts at −9° (the view's pitch, negative = down). The keys move it at about 150°/s, with a short ramp, between about −79° and +71°.
+  - The camera pivots a little around Ed's head as it tilts: it sits about 1.0–1.5 above his origin.
+  - No float holding the pitch was found: no angle in radians or degrees, no sine, no copy in the camera's blocks (`[actor+0/4/8/0x14]`), its data block or its settings sets. Only the camera's and the render camera's matrices change.
+  - Writing the camera's matrices with another pitch is undone the next frame. So the pitch is kept somewhere not yet found; the game's AI variables are the likely place.
+  - The mod therefore draws the mouse's share of the pitch on top of the game's, about the eye, in the view copy, as it does for the third-person tilt.
+- **Camera data block `+0x2C..+0x40`:** two points, about 0.6 apart along Ed's facing. They are written only outside Look.
+- **The Look keys:** there are input actions `BT_Camera_LookLeft/Right/Up/Down`, each And(ActionOff ?, Or(arrow key, Or(movement key action, pad direction, stick))). Switching only those off still left the movement keys turning Ed in Look. So Look turns by the general movement actions `Button_Left/Right/Up/Down` (Or(movement key action, pad direction, stick)), at least for turning.
+- **How actions are evaluated** (`0x44A600` loop, once a frame):
+  - Every action whose byte `+0x18` is 1 goes through `0x44B2C0`.
+  - That clears `+0x14` and evaluates the keyword list at `+4`; a NULL list is "off", like the game's own empty `Button_Kick`. The count at `+0` isn't used there.
+  - `+0x10` then counts frames held up, or frames released down.
+  - The mod's `LookKeys=0` sets `+4` of those eight actions to NULL while Look is held, and puts it back afterwards.
+
 ## Open questions (to settle during task 3 testing)
 
 1. Does a written `+0x40` stick, or does the game reset it to 0 the moment Ed moves? The recording shows a reset to 0 on walking. The mod may need to write it every frame, or hook the code that resets it.

@@ -17,6 +17,15 @@ double ini_double(const char *section, const char *key, double def);
    reach every running module's hook. Call from init. 1 = hooked. */
 int game_hook(uint32_t addr, const uint8_t *sig, uint32_t sig_len, uint32_t steal_len);
 
+/* ---- the game's input actions (docs/research/02-camera-memory-map.md section 8) ----
+   A table of [ADDR_ACTION_COUNT] entries of ACTION_STRIDE bytes at [ADDR_ACTION_TABLE]: +0 keyword count,
+   +4 -> keywords (8 bytes each: a 16-bit code or value, then flags), +8 script name, +0xC name in Current.cfg
+   (only for actions the Controls menu can change), +0x10 state (frames held, negative = released),
+   +0x14 analog value, +0x18 byte: 1 = evaluated every frame. An action with no keywords (+4 = NULL) is never on. */
+#define ADDR_ACTION_COUNT 0x93EDE8u
+#define ADDR_ACTION_TABLE 0x93EDECu
+#define ACTION_STRIDE     0x1Cu
+
 /* ---- a module ---- */
 typedef struct qol_module {
     const char *name;     /* its TTQoL.ini section and log name, e.g. "Camera" */

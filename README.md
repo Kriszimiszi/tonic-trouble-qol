@@ -11,7 +11,8 @@ Supported: the English retail PC version (`TonicTrouble.exe` SHA256 `37631F2F…
 - **Direct camera:** the mod builds the view itself, like a modern third-person game. The camera follows Ed through a light spring, at a fixed distance.
 - **Stops at walls:** each frame the game's own camera collision sphere is swept, with the game's own collision routine, from the point the camera looks at out to where the camera should be. The camera stops where it first touches something, floors included, so you can look up from low down.
 - **Controls follow the view:** the view's direction is copied into the game's camera, so Ed runs where you look, even right after a big turn.
-- **Game keys still work:** the game's swing back behind Ed waits until you leave the mouse alone (`ReturnDelaySeconds`). Your Camera Angle and Look keys keep working; while Look is held, the module leaves the camera alone.
+- **Game keys still work:** the game's swing back behind Ed waits until you leave the mouse alone (`ReturnDelaySeconds`). Your Camera Angle and Look keys keep working.
+- **Mouse look in Look mode:** while Look (first person) is held, the mouse turns Ed left and right, and the view follows him as it does with the movement keys. It also tilts the view up and down. The movement keys no longer move the view while you look (`LookKeys`). When you let go after turning, the camera comes back behind the direction you were looking (`LookSetsCamera`).
 - **F8** switches the mouse camera on or off while you play.
 
 ### Controls (`[Controls]`)
@@ -68,6 +69,11 @@ Each module has its own section, with `Enabled=0` to switch it off.
 | `InstantTurn` | 1 | Older mode only: the drawn view turns with the mouse at once, while the game camera glides after it |
 | `LeadSeconds` | 0.25 | Older mode only: how far ahead the camera aims while you turn, to cancel the game's ~0.3 s camera smoothing |
 | `BehindAngleDeg` | 98.6 | Calibration: where "behind Ed" is relative to his facing |
+| `MouseLook` | 1 | 1 = in Look mode (first person) the mouse turns Ed and tilts the view. `InvertX` / `InvertY` apply |
+| `LookSensitivity` | same as `Sensitivity` | Degrees per mouse count in Look mode, both directions |
+| `LookPitchMinDeg` / `LookPitchMaxDeg` | -80 / 80 | Up/down limits of the Look view (negative = down). The game's own keys reach about -79 / +71 |
+| `LookKeys` | 0 | 1 = the game's own keys (movement keys, arrows, pad) also keep turning and tilting the Look view. 0 = only the mouse does, while `MouseLook` is on |
+| `LookSetsCamera` | 1 | After you turned while looking, the camera comes back behind the direction you were looking. 0 = back to where it was before Look |
 | `BlockGameMouse` | 0 | 1 hides mouse movement from the game itself |
 | `TraceCameraWrites` | 0 | Research aid: 1 = for 3 s after loading, log which game code writes the camera's position (CPU debug registers; watches only) |
 
@@ -93,7 +99,7 @@ Each module has its own section, with `Enabled=0` to switch it off.
 | `core\` | `core.c` (module runner, ini helpers) and `module.h` (the module interface) |
 | `modules\camera\` | The camera module |
 | `modules\controls\` | The Controls module (mouse buttons in the game's Controls menu) |
-| `tests\` | `core_test.c` loads the core twice, as a hot reload does, and checks that module state carries over, that a mismatched interface is refused, and the Controls module's binding, menu name and save conversion on a fake action. `proxy_test.c` checks that the proxy passes winmm calls through |
+| `tests\` | `core_test.c` loads the core twice, as a hot reload does, and checks that module state carries over, that a mismatched interface is refused, the Controls module's binding, menu name and save conversion on a fake action, and that it takes a binding back from `TTQoL-controls.ini` after losing its state. `proxy_test.c` checks that the proxy passes winmm calls through |
 | `docs\research\` | What is known about the game's camera: the research brief and the memory map |
 | `TTQoL.ini` | Settings template |
 

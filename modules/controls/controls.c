@@ -19,12 +19,7 @@
 
 #define SECTION "Controls"
 
-/* The game's input actions: a table of [ADDR_ACTION_COUNT] entries of ACTION_STRIDE bytes at
-   [ADDR_ACTION_TABLE]: +0 keyword count, +4 -> keywords (8 bytes each: a 16-bit code or value, then flags),
-   +8 script name, +0xC name in Current.cfg (only for actions the Controls menu can change), +0x10 state. */
-#define ADDR_ACTION_COUNT 0x93EDE8u
-#define ADDR_ACTION_TABLE 0x93EDECu
-#define ACTION_STRIDE     0x1Cu
+/* The game's input actions: see ADDR_ACTION_TABLE in module.h. */
 #define KW_KEY_PRESSED    0xF006u /* + DirectInput key index */
 #define KW_MOUSE_PRESSED  0xF020u /* + 3 left, 4 right, 5 middle, 6 other */
 
@@ -54,7 +49,7 @@ static const struct {
 #define FILE_SECTION "MouseBindings"
 static char g_file[MAX_PATH];
 
-#define STATE_MAGIC  0x43544C31u /* change when the meaning of a field changes */
+#define STATE_MAGIC  0x43544C32u /* change when the meaning of a field changes */
 #define MAX_BINDINGS 24
 
 struct binding {
@@ -179,7 +174,9 @@ static void save_file(void)
 }
 
 /* Replace the mouse bindings with the file's. Each applies only if its action still has the key it had when
-   the file was written. 0 = the game's action table isn't there yet. */
+   the file was written, or is already on that button (this module's state was lost while the game kept the
+   binding, e.g. a reload after an earlier module's state changed size). 0 = the game's action table isn't
+   there yet. */
 static int apply_file(void)
 {
     int ok = 1;
@@ -197,8 +194,9 @@ static int apply_file(void)
         *eq = 0;
         uintptr_t a = action_by_name(p);
         volatile uint16_t *k = a ? leaf(a) : NULL;
-        if (!button_name((uint16_t)button) || !k || k[0] != KW_KEY_PRESSED || k[4] != fallback ||
-            S->n >= MAX_BINDINGS) {
+        int on_key = k && k[0] == KW_KEY_PRESSED && k[4] == fallback;
+        int on_button = k && k[0] == KW_MOUSE_PRESSED && k[4] == button;
+        if (!button_name((uint16_t)button) || !(on_key || on_button) || find(a) >= 0 || S->n >= MAX_BINDINGS) {
             tlog("controls: %s=%s not applied (action's key is now %u)", p, eq + 1, k ? k[4] : 0);
             *eq = '=';
             continue;

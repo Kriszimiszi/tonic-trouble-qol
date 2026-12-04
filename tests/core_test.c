@@ -129,6 +129,34 @@ static int run(const char *path, const core_host *host, int expect_kept)
     return 1;
 }
 
+/* A reload where the Controls module lost its state (an earlier module's state changed size) while the game
+   kept the mouse binding: it must take the binding back from TTQoL-controls.ini, so saving still converts it. */
+static int lost_state_run(const char *path, const core_host *host)
+{
+    memset(g_state, 0, sizeof g_state);
+    g_kw[0] = 0xF020, g_kw[2] = 4; /* still on the right button in the game */
+    HMODULE m = LoadLibraryA(path);
+    core_init_t init = m ? (core_init_t)GetProcAddress(m, "core_init") : NULL;
+    core_shutdown_t shutdown = m ? (core_shutdown_t)GetProcAddress(m, "core_shutdown") : NULL;
+    core_mouse_t mouse = m ? (core_mouse_t)GetProcAddress(m, "core_mouse") : NULL;
+    core_hook_t hook = m ? (core_hook_t)GetProcAddress(m, "core_hook") : NULL;
+    if (!init || !shutdown || !mouse || !hook || !init(host)) {
+        printf("FAIL: core did not load\n");
+        return 0;
+    }
+    long none[4] = {0, 0, 0, 0};
+    mouse(none, 1);
+    uint32_t args[4] = {(uint32_t)(uintptr_t)g_action, 1, 0, 0};
+    g_seen[0] = g_seen[1] = 0;
+    hook(ADDR_SAVE, args, fake_save);
+    int ok = g_seen[0] == 0xF006 && g_seen[1] == 23 && g_kw[0] == 0xF020 && g_kw[2] == 4;
+    if (!ok)
+        printf("FAIL: binding not taken back: save saw %X %X, after it %X %X\n", g_seen[0], g_seen[1], g_kw[0], g_kw[2]);
+    shutdown();
+    FreeLibrary(m);
+    return ok;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -144,6 +172,14 @@ int main(int argc, char **argv)
     g_action[1] = (uint32_t)(uintptr_t)g_kw;
     g_action[2] = (uint32_t)(uintptr_t)"Camera_Key";
     g_action[3] = (uint32_t)(uintptr_t)"Camera_Key";
+    /* the game's action table pointer and count, at their addresses in the game, holding the fake action */
+    uint32_t *table = (uint32_t *)VirtualAlloc((void *)0x93E000, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (table) {
+        *(uint32_t *)0x93EDE8 = 1;
+        *(uint32_t *)0x93EDEC = (uint32_t)(uintptr_t)g_action;
+    } else {
+        printf("  (game action table address not free here: the file part of the Controls test is skipped)\n");
+    }
 
     printf("first load:\n");
     if (!run(argv[1], &host, 0))
@@ -152,6 +188,11 @@ int main(int argc, char **argv)
     g_kept = 0;
     if (!run(argv[1], &host, 1))
         return 1;
+    if (table) {
+        printf("third load (Controls state lost, binding kept in the game):\n");
+        if (!lost_state_run(argv[1], &host))
+            return 1;
+    }
 
     core_host bad = host;
     bad.version = CORE_API_VERSION + 1;

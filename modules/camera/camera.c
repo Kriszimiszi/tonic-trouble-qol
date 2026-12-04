@@ -47,6 +47,12 @@ static struct {
     int camera_collision;   /* sweep the game's camera collision sphere along our line of sight */
     int sync_game_camera;   /* write the drawn camera pose back into the game's camera object, so Ed's
                                controls (and its wall checks) work from the camera you see */
+    /* Look mode (first person): the mouse turns Ed (the game's view follows him) and tilts the view */
+    int mouse_look;
+    double look_sens_deg;     /* degrees per mouse count, both axes */
+    double look_pitch_min_deg, look_pitch_max_deg; /* view pitch limits (negative = down) */
+    int look_sets_camera;     /* after Look, put the third-person camera behind the direction you looked */
+    int look_keys;            /* 1 = the game's keys keep turning and tilting the Look view too */
 } cfg;
 
 static void load_config(void)
@@ -78,6 +84,18 @@ static void load_config(void)
     cfg.sync_cam_position = ini_int(SECTION, "SyncCameraPosition", 0);
     cfg.trace_cam_writes = ini_int(SECTION, "TraceCameraWrites", 0);
     cfg.camera_collision = ini_int(SECTION, "CameraCollision", 1);
+    cfg.mouse_look = ini_int(SECTION, "MouseLook", 1);
+    cfg.look_sens_deg = ini_double(SECTION, "LookSensitivity", cfg.sens_deg);
+    cfg.look_pitch_min_deg = ini_double(SECTION, "LookPitchMinDeg", -80.0);
+    cfg.look_pitch_max_deg = ini_double(SECTION, "LookPitchMaxDeg", 80.0);
+    cfg.look_sets_camera = ini_int(SECTION, "LookSetsCamera", 1);
+    cfg.look_keys = ini_int(SECTION, "LookKeys", 0);
+    if (cfg.look_pitch_min_deg < -89.0)
+        cfg.look_pitch_min_deg = -89.0;
+    if (cfg.look_pitch_max_deg > 89.0)
+        cfg.look_pitch_max_deg = 89.0;
+    if (cfg.look_pitch_max_deg < cfg.look_pitch_min_deg)
+        cfg.look_pitch_max_deg = cfg.look_pitch_min_deg;
     if (cfg.cam_distance < 1.0)
         cfg.cam_distance = 1.0;
     if (cfg.dist_return_s < 0.01)
@@ -90,7 +108,7 @@ static void load_config(void)
 /* state (in the loader's block, so it survives a reload)               */
 /* ------------------------------------------------------------------ */
 
-#define STATE_MAGIC 0x54544D32u /* change when the meaning of a field changes */
+#define STATE_MAGIC 0x54544D33u /* change when the meaning of a field changes */
 
 struct camera_state {
     uint32_t magic, size;
@@ -131,6 +149,13 @@ struct camera_state {
     unsigned direct_frames, coll_frames;
     DWORD cam_key_tick;    /* GetTickCount when the Camera Angle key was last seen held */
     unsigned sync_frames, early_syncs;
+    /* mouse look (Look mode) */
+    int in_look;           /* Look mode was on at the last mouse read */
+    int look_seen;         /* the game's first-person camera has been seen this Look */
+    double look_dp;        /* mouse pitch added to the game's own Look pitch (radians, + = up) */
+    double look_game_pitch; /* the game's own Look pitch, last seen (radians) */
+    double look_fwd0, look_fwd; /* view direction (world yaw) when first seen and last seen this Look */
+    unsigned look_turns, look_mismatch, look_view_frames;
 };
 static struct camera_state *S;
 
@@ -283,6 +308,11 @@ static void report_stats(void)
     g_sweep_tmin = 1.0;
     g_local_syncs = g_coll_rejected = g_coll_log_n = 0; /* up to 50 wall-check lines per 5 s */
     S->direct_frames = S->coll_frames = S->sync_frames = S->early_syncs = 0;
+    if (S->look_turns || S->look_view_frames || S->look_mismatch)
+        tlog("  mouse look: Ed turned %u frames, view tilted %u frames (mouse pitch %+.1f deg on the game's %+.1f), "
+             "heading mismatches %u",
+             S->look_turns, S->look_view_frames, S->look_dp / DEG, S->look_game_pitch / DEG, S->look_mismatch);
+    S->look_turns = S->look_view_frames = S->look_mismatch = 0;
     if (g_held || g_followed_small || g_followed_big)
         tlog("  game moved the camera target: held back %u, followed small %u, followed big (Camera Angle key) %u, "
              "largest small step %.1f deg",
@@ -293,6 +323,179 @@ static void report_stats(void)
     g_max_small_step = 0.0;
     g_polls = g_writes = g_fails = g_look_frames = g_tilt_frames = g_tilt_skips = 0;
     g_sum_dx = g_sum_dy = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* mouse look in Look mode (first person)                               */
+/* ------------------------------------------------------------------ */
+
+/* Ed's heading: world angle in radians (0..2pi) in his dynamics block ([[Ed+4]+8] + 0x184), equal to the angle
+   of his matrix's first row. The game rebuilds his matrix from it every frame, and in Look mode it builds the
+   first-person view from his matrix (view yaw = heading - 90 deg) in the same frame, so writing it at the
+   mouse read turns Ed and the view at once. (Writing his matrix, or the camera's, is undone the next frame.) */
+#define ED_DYN_HEADING 0x184u
+
+/* The actions that turn and tilt the Look view: the movement actions (Button_*: movement keys, pad, stick; in
+   Look they turn Ed instead of moving him) and Look's own (BT_Camera_Look*: those plus the arrow keys). With
+   LookKeys=0 they are switched off for the duration of each Look, so only the mouse moves the view (switching
+   off only the BT_ ones left the movement keys turning Ed): their keyword pointer is set to NULL, which the game's input code evaluates as "not pressed" (as
+   for its own empty actions), and put back afterwards. Kept in this copy of the core only (not the state
+   block): on a reload the new core starts before the old one shuts down, and the old one restores them. */
+static const char *const LOOK_KEY_ACTIONS[] = {"Button_Left",        "Button_Right",        "Button_Up",
+                                               "Button_Down",        "BT_Camera_LookLeft",  "BT_Camera_LookRight",
+                                               "BT_Camera_LookUp",   "BT_Camera_LookDown"};
+#define N_LOOK_KEYS (int)(sizeof LOOK_KEY_ACTIONS / sizeof LOOK_KEY_ACTIONS[0])
+static uintptr_t g_keys_action[N_LOOK_KEYS], g_keys_kw[N_LOOK_KEYS];
+static int g_keys_off;
+
+static uintptr_t action_by_script_name(const char *name)
+{
+    int ok = 1;
+    uint32_t n = (uint32_t)rd32(ADDR_ACTION_COUNT, &ok);
+    uintptr_t t = rd32(ADDR_ACTION_TABLE, &ok);
+    if (!ok || !t || n > 4096 || !mem_ok(t, n * ACTION_STRIDE, READ_FLAGS))
+        return 0;
+    size_t len = strlen(name) + 1;
+    for (uint32_t i = 0; i < n; i++) {
+        uintptr_t s = *(volatile uint32_t *)(t + i * ACTION_STRIDE + 8);
+        if (s && mem_ok(s, len, READ_FLAGS) && memcmp((const void *)s, name, len) == 0)
+            return t + i * ACTION_STRIDE;
+    }
+    return 0;
+}
+
+static void look_keys_off(void)
+{
+    if (g_keys_off)
+        return;
+    g_keys_off = 1;
+    int n = 0;
+    for (int i = 0; i < N_LOOK_KEYS; i++) {
+        uintptr_t a = action_by_script_name(LOOK_KEY_ACTIONS[i]);
+        g_keys_action[i] = g_keys_kw[i] = 0;
+        if (!a || !mem_ok(a, ACTION_STRIDE, WRITE_FLAGS) || !*(volatile uint32_t *)(a + 4))
+            continue;
+        g_keys_action[i] = a;
+        g_keys_kw[i] = *(volatile uint32_t *)(a + 4);
+        *(volatile uint32_t *)(a + 4) = 0;
+        n++;
+    }
+    static int logged;
+    if (!logged || n != N_LOOK_KEYS) {
+        logged = 1;
+        tlog("mouse look: %d of %d Look key actions switched off while looking", n, N_LOOK_KEYS);
+    }
+}
+
+static void look_keys_on(void)
+{
+    if (!g_keys_off)
+        return;
+    g_keys_off = 0;
+    for (int i = 0; i < N_LOOK_KEYS; i++) {
+        uintptr_t a = g_keys_action[i];
+        if (a && mem_ok(a, ACTION_STRIDE, WRITE_FLAGS) && *(volatile uint32_t *)(a + 4) == 0)
+            *(volatile uint32_t *)(a + 4) = (uint32_t)g_keys_kw[i];
+        g_keys_action[i] = g_keys_kw[i] = 0;
+    }
+}
+
+/* The game's first-person camera is in place: it sits at Ed's head, not out behind him (Look mode switches
+   over within a frame or two). */
+static int look_camera_ready(uintptr_t cam_m, uintptr_t tgt_m)
+{
+    if (!mem_ok(cam_m, 0x58, READ_FLAGS))
+        return 0;
+    double px = rdf(cam_m + 4) - rdf(tgt_m + 4), py = rdf(cam_m + 8) - rdf(tgt_m + 8);
+    return px * px + py * py < 1.0;
+}
+
+static float g_head_written = -1.0f; /* heading this copy of the core wrote last (-1 = none) */
+
+static void look_mouse(LONG dx, LONG dy, uintptr_t cam_m, uintptr_t target, uintptr_t tgt_m)
+{
+    if (!S->in_look) {
+        S->in_look = 1;
+        S->look_seen = 0;
+        S->look_dp = 0.0; /* the game starts each Look level-ish (-9 deg); so does the mouse */
+    }
+    if (!cfg.mouse_look) {
+        look_keys_on();
+        return;
+    }
+    if (cfg.look_keys)
+        look_keys_on();
+    else
+        look_keys_off();
+    if (look_camera_ready(cam_m, tgt_m)) {
+        double Y[3] = {rdf(cam_m + 0x1C), rdf(cam_m + 0x20), rdf(cam_m + 0x24)}; /* view looks along -Y */
+        double fz = -Y[2];
+        S->look_game_pitch = asin(fz > 1.0 ? 1.0 : fz < -1.0 ? -1.0 : fz);
+        S->look_fwd = atan2(-Y[1], -Y[0]);
+        if (!S->look_seen) {
+            S->look_seen = 1;
+            S->look_fwd0 = S->look_fwd;
+        }
+    }
+
+    /* left/right: turn Ed. Same direction and sign rules as the third-person turn (InvertX applies):
+       there a positive step turns the view's direction the same way. */
+    if (dx != 0) {
+        int ok = 1;
+        uintptr_t dyn = rd32(rd32(target + 4, &ok) + 8, &ok);
+        uintptr_t h = dyn + ED_DYN_HEADING;
+        if (ok && mem_ok(h, 4, WRITE_FLAGS)) {
+            double head = rdf(h);
+            double face = atan2(rdf(tgt_m + 0x14), rdf(tgt_m + 0x10)); /* Ed's first matrix row */
+            /* the field is Ed's heading: it matches his matrix, or is still what was written here last (his
+               matrix can trail a fast mouse turn by more than 10 degrees) */
+            if (fabs(wrap_pi(head - face)) < 10.0 * DEG || rdf(h) == g_head_written) {
+                double step = dx * cfg.look_sens_deg * DEG * (cfg.invert_x ? -1.0 : 1.0);
+                double nh = fmod(head + step, TWO_PI);
+                if (nh < 0.0)
+                    nh += TWO_PI;
+                *(volatile float *)h = (float)nh;
+                g_head_written = (float)nh;
+                S->look_turns++;
+            } else if (S->look_mismatch++ == 0) {
+                tlog("mouse look: Ed's heading field (%.1f deg) doesn't match his facing (%.1f deg); not turning him",
+                     head / DEG, face / DEG);
+            }
+        }
+    }
+
+    /* up/down: the view's pitch on top of the game's own (its keys, with LookKeys=1); mouse down looks down,
+       as in the third-person tilt (InvertY applies). Drawn only: see apply_look_view. */
+    if (dy != 0) {
+        double lo = cfg.look_pitch_min_deg * DEG - S->look_game_pitch;
+        double hi = cfg.look_pitch_max_deg * DEG - S->look_game_pitch;
+        if (lo > 0.0)
+            lo = 0.0;
+        if (hi < 0.0)
+            hi = 0.0;
+        double p = S->look_dp - dy * cfg.look_sens_deg * DEG * (cfg.invert_y ? -1.0 : 1.0);
+        S->look_dp = p < lo ? lo : p > hi ? hi : p;
+    }
+}
+
+/* Look mode has ended: if Ed was turned while looking, put the third-person camera behind the direction he
+   now looks, so play carries on where you were looking. */
+static void look_end(void)
+{
+    S->in_look = 0;
+    look_keys_on();
+    if (!cfg.mouse_look || !cfg.look_sets_camera || !S->look_seen ||
+        fabs(wrap_pi(S->look_fwd - S->look_fwd0)) < 1.0 * DEG)
+        return;
+    g_world = wrap_pi(S->look_fwd + 3.141592653589793);
+    g_view_yaw = g_world;
+    g_omega = 0.0;
+    g_active = 1;
+    g_have_written = 0;
+    g_yaw_sync = 1;
+    g_last_dx_tick = GetTickCount(); /* ReturnDelaySeconds counts from here */
+    S->have_piv = 0;
+    tlog("mouse look: camera placed behind the look direction (%.1f deg)", S->look_fwd / DEG);
 }
 
 static void on_mouse_frame(LONG dx, LONG dy)
@@ -310,8 +513,10 @@ static void on_mouse_frame(LONG dx, LONG dy)
         tlog("mouse camera switched %s", g_enabled_rt ? "ON" : "OFF");
     }
     g_prev_toggle = down;
-    if (!g_enabled_rt)
+    if (!g_enabled_rt) {
+        look_keys_on();
         return;
+    }
     if (cfg.cam_angle_vk && (GetAsyncKeyState(cfg.cam_angle_vk) & 0x8000))
         S->cam_key_tick = GetTickCount();
 
@@ -340,6 +545,7 @@ static void on_mouse_frame(LONG dx, LONG dy)
         !mem_ok(set1 + SET_ORBIT_ANGLE, 4, WRITE_FLAGS) || !mem_ok(set3 + SET_ORBIT_ANGLE, 4, WRITE_FLAGS)) {
         g_fails++;
         g_active = 0;
+        look_keys_on();
         return;
     }
 
@@ -350,15 +556,21 @@ static void on_mouse_frame(LONG dx, LONG dy)
         g_active = 0;
         g_tilt = 0.0;
         S->have_piv = 0;
+        S->in_look = 0;
+        look_keys_on();
     }
 
-    /* Look mode (first person): leave the camera to the game. (A camera-near-Ed distance check
-       was tried and removed: it fired falsely when collisions pulled the camera in.) */
+    /* Look mode (first person): the game's camera, turned by the mouse through Ed (MouseLook). (A
+       camera-near-Ed distance check alone was tried and removed: it fired falsely when collisions pulled the
+       camera in.) */
     if (rdf(set1 + SET_LOOK_FLAG) != 0.0f) {
         g_look_frames++;
         g_omega = 0.0; /* keep g_world and g_tilt, so the camera returns to the mouse view after Look */
+        look_mouse(dx, dy, cam_m, target, tgt_m);
         return;
     }
+    if (S->in_look)
+        look_end();
 
     /* Tilt: + mouse down (dy > 0) raises the camera, so the view looks further down.
        Same limits as apply_tilt(): the result stays within [PitchMin, PitchMax], but a game
@@ -484,6 +696,65 @@ static void view_from_axes(const double X[3], const double Y[3], const double Z[
     pos[0] = (float)-(X[0] * P[0] + X[1] * P[1] + X[2] * P[2]);
     pos[1] = (float)-(Z[0] * P[0] + Z[1] * P[1] + Z[2] * P[2]);
     pos[2] = (float)(Y[0] * P[0] + Y[1] * P[1] + Y[2] * P[2]);
+}
+
+/* 1 if the view block is exactly the one the game built from the camera's world matrix (X, Y, Z, P):
+   only that view (the gameplay camera's) is ever changed. */
+static int view_matches(const uint8_t *view, const double X[3], const double Y[3], const double Z[3],
+                        const double P[3])
+{
+    float vpos[3], vrot[9];
+    view_from_axes(X, Y, Z, P, vpos, vrot);
+    const float *src_pos = (const float *)(view + 0x04);
+    const float *src_rot = (const float *)(view + 0x10);
+    const float *src_rot2 = (const float *)(view + 0x34);
+    for (int i = 0; i < 3; i++)
+        if (fabsf(vpos[i] - src_pos[i]) > 0.05f + 1e-4f * fabsf(src_pos[i]))
+            return 0;
+    for (int i = 0; i < 9; i++)
+        if (fabsf(vrot[i] - src_rot[i]) > 2e-3f || fabsf(src_rot2[i] - src_rot[i]) > 1e-4f)
+            return 0;
+    return 1;
+}
+
+/* Look mode: draw the game's first-person view tilted by the mouse pitch, about the eye. The game's own
+   pitch (its keys) stays underneath; the sum is held within LookPitchMin/MaxDeg. */
+static void apply_look_view(uint8_t *view, uintptr_t cam_m, uintptr_t tgt_m)
+{
+    if (!cfg.mouse_look || !S->in_look || fabs(S->look_dp) < 1e-6 || !look_camera_ready(cam_m, tgt_m))
+        return;
+    const volatile float *w = (const volatile float *)(cam_m + 4);
+    double P[3] = {w[0], w[1], w[2]};
+    double X[3] = {w[3], w[4], w[5]};
+    double Y[3] = {w[6], w[7], w[8]};
+    double Z[3] = {w[9], w[10], w[11]};
+    if (!view_matches(view, X, Y, Z, P)) {
+        g_tilt_skips++;
+        return;
+    }
+    double fz = -Y[2];
+    double p0 = asin(fz > 1.0 ? 1.0 : fz < -1.0 ? -1.0 : fz); /* the game's pitch; the view looks along -Y */
+    double lo = cfg.look_pitch_min_deg * DEG, hi = cfg.look_pitch_max_deg * DEG;
+    if (p0 < lo)
+        lo = p0;
+    if (p0 > hi)
+        hi = p0;
+    double p = p0 + S->look_dp;
+    p = p < lo ? lo : p > hi ? hi : p;
+    /* raising the view by dp = lowering Y's elevation by dp: Y' = Y cos d + Z sin d, Z' = Z cos d - Y sin d
+       with d = -dp (X x Y = Z; X is horizontal) */
+    double d = -(p - p0), c = cos(d), s = sin(d);
+    double Y2[3], Z2[3];
+    for (int i = 0; i < 3; i++) {
+        Y2[i] = Y[i] * c + Z[i] * s;
+        Z2[i] = Z[i] * c - Y[i] * s;
+    }
+    float vpos[3], vrot[9];
+    view_from_axes(X, Y2, Z2, P, vpos, vrot);
+    memcpy(view + 0x04, vpos, sizeof vpos);
+    memcpy(view + 0x10, vrot, sizeof vrot);
+    memcpy(view + 0x34, vrot, sizeof vrot);
+    S->look_view_frames++;
 }
 
 /* Critically damped spring towards target (no overshoot), frame-rate independent: the standard
@@ -697,8 +968,10 @@ static void apply_tilt(uint8_t *view)
     if (!ok || !mem_ok(cam_m, 0x58, READ_FLAGS) || !mem_ok(tgt_m + 4, 12, READ_FLAGS) ||
         !mem_ok(set1 + SET_LOOK_FLAG, SET_AIM_HEIGHT + 8 - SET_LOOK_FLAG, READ_FLAGS))
         return;
-    if (rdf(set1 + SET_LOOK_FLAG) != 0.0f)
-        return; /* Look mode: untouched */
+    if (rdf(set1 + SET_LOOK_FLAG) != 0.0f) {
+        apply_look_view(view, cam_m, tgt_m); /* Look mode: only the mouse pitch, if any */
+        return;
+    }
 
     const volatile float *w = (const volatile float *)(cam_m + 4);
     double P[3] = {w[0], w[1], w[2]};
@@ -754,21 +1027,11 @@ static void apply_tilt(uint8_t *view)
         return;
 
     /* Only touch a view that is exactly the gameplay camera's: rebuild it from W and compare. */
-    float vpos[3], vrot[9];
-    view_from_axes(X, Y, Z, P, vpos, vrot);
-    const float *src_pos = (const float *)(view + 0x04);
-    const float *src_rot = (const float *)(view + 0x10);
-    const float *src_rot2 = (const float *)(view + 0x34);
-    for (int i = 0; i < 3; i++)
-        if (fabsf(vpos[i] - src_pos[i]) > 0.05f + 1e-4f * fabsf(src_pos[i]))
-            ok = 0;
-    for (int i = 0; i < 9; i++)
-        if (fabsf(vrot[i] - src_rot[i]) > 2e-3f || fabsf(src_rot2[i] - src_rot[i]) > 1e-4f)
-            ok = 0;
-    if (!ok) {
+    if (!view_matches(view, X, Y, Z, P)) {
         g_tilt_skips++;
         return;
     }
+    float vpos[3], vrot[9];
 
     if (direct) {
         build_direct_view(view, set1, cam_m, actor, E, P);
@@ -1018,10 +1281,17 @@ static int camera_init(void *state)
          "DistanceReturn %.2fs, CameraCollision %d, GameCollision %d",
          cfg.direct_camera, cfg.cam_distance, cfg.base_pitch_deg, cfg.follow_xy_s, cfg.follow_z_s,
          cfg.dist_return_s, cfg.camera_collision, cfg.game_collision);
+    tlog("camera look: MouseLook %d, LookSensitivity %.3f, look pitch %.0f..%.0f deg, LookSetsCamera %d, LookKeys %d",
+         cfg.mouse_look, cfg.look_sens_deg, cfg.look_pitch_min_deg, cfg.look_pitch_max_deg, cfg.look_sets_camera,
+         cfg.look_keys);
     return 1;
 }
 
-static void camera_shutdown(void) { trace_stop(); }
+static void camera_shutdown(void)
+{
+    trace_stop();
+    look_keys_on(); /* only this copy's own record: the state block may already belong to the next core */
+}
 
 static void camera_mouse(long *mouse_state, int valid)
 {
