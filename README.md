@@ -105,7 +105,7 @@ Each module has its own section, with `Enabled=0` to switch it off.
 | `Enabled` | 1 | 0 switches the HUD module off (the HUD as the game draws it) |
 | `CenterZone` | 0.35 | HUD objects this close to the middle (fraction of the half-width, in the 4:3 layout) are not moved |
 | `EdgeInset` | 2 | Pulls the moved HUD back in from the screen's edges, in percent of the screen width. 0 = all the way out (the 4:3 distance from the edge); it never goes further in than the game's own place |
-| `FitDialogueBox` | 1 | 1 = the dialogue box is only as wide as its text. 0 = the game's box, 90 % of the screen width |
+| `FitDialogueBox` | 1 | 1 = the dialogue box is only as wide as its text, and only as tall as short text (never taller than the game's box). 0 = the game's box, 90 % of the screen width |
 | `DialogueBoxPadding` | 25 | Space between the dialogue text and the box's sides, in percent of the box's height |
 | `LogObjects` | 0 | Research aid: 1 = a moment after loading, log every HUD object of one frame and how far it is moved |
 

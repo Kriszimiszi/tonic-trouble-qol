@@ -66,12 +66,13 @@ static const uint8_t SIG_TEXT_LETTER[] = {0x8B, 0x44, 0x24, 0x08, 0x56, 0x50, 0x
 #define MAT_POS   0x04u
 #define MAT_LIN   0x34u
 #define CAM_CENTER_X 0x84u /* camera: screen x of the view's centre (pixels) */
+#define CAM_CENTER_Y 0x88u /* camera: screen y of the view's centre (pixels, downwards; camera y is up) */
 
 /* The dialogue box: a flat rectangle drawn by 0x446500(viewport attributes, left, right, top, bottom, material)
    at the text viewport's pixel edges, read from the game's copy of that viewport's attributes (ADDR_TEXT_VP: +0
    height, +4 width, +0x24/+0x28/+0x2C/+0x30 top/bottom/left/right in pixels). It spans 5-95 % of the screen.
    Just before the box, the game asks 0x445AE0(box material, &out) whether to draw it; right after, it passes
-   the same edges to 0x43EFD0 for what follows. So the box is narrowed to the text by changing the left/right
+   the same edges to 0x43EFD0 for what follows. So the box is fitted to the text by changing the left/right/bottom
    edges after 0x445AE0 and putting them back at 0x43EFD0. The text is the glyphs the letter routine draws while
    one of the game's two dialogue routines runs: 0x418590 draws its text into the text viewport, 0x418D90 (word-
    wrapped text) into the full-screen one; both draw the box the same way. */
@@ -100,16 +101,96 @@ static struct {
     int log;
 } cfg;
 
-/* dialogue text seen since the box was last drawn (pixels), and the box edges while narrowed */
-static double g_text_min, g_text_max;
+/* Letters drawn by the dialogue routines since the box was last drawn (screen pixels). Not all of them are the
+   dialogue: other text drawn while a dialogue routine runs (such as the Look mode camera icon) comes too. So the
+   letters are grouped, each joining any other within JOIN_X of the box's width sideways and JOIN_Y of its height
+   up or down (words of a line are under 50 px apart, lines 47 px, in a 1730 x 217 px box at 1080p), and the
+   largest group is taken as the dialogue. */
+#define MAX_GLYPHS 1024
+#define JOIN_X     0.1
+#define JOIN_Y     0.3
+static float g_gx[MAX_GLYPHS], g_gy[MAX_GLYPHS];
 static int g_text_n;
+
+/* The text's lines (pixels), to find the line spacing: a letter's point is about its middle, so the descenders
+   of p, y... reach about half a line below the last line's point. Letters of one line are not all at the same
+   height (punctuation sits a few pixels lower), so heights closer than ROW_MERGE of the box's height count as
+   one line (lines are 47 px apart, punctuation 4 px off). */
+#define MAX_TEXT_ROWS 16
+#define ROW_MERGE  0.1
+#define LINE_GUESS 0.22 /* line spacing as a fraction of the game's box height, for one-line text (47 / 217 px) */
+
+typedef struct {
+    int n;                        /* letters in the dialogue's group */
+    double lo, hi, top, bot;      /* their extent */
+    double pitch;                 /* line spacing; 0 = one line */
+} text_extent_t;
+
+static void text_extent(int n, int32_t box_w, int32_t box_h, text_extent_t *e)
+{
+    static int16_t group[MAX_GLYPHS];
+    static int16_t stack[MAX_GLYPHS];
+    double jx = JOIN_X * box_w, jy = JOIN_Y * box_h;
+    int ngroups = 0, best = -1, best_n = 0;
+    for (int i = 0; i < n; i++)
+        group[i] = -1;
+    for (int i = 0; i < n; i++) {
+        if (group[i] >= 0)
+            continue;
+        int g = ngroups++, sp = 0, cnt = 0;
+        group[i] = (int16_t)g;
+        stack[sp++] = (int16_t)i;
+        while (sp) {
+            int a = stack[--sp];
+            cnt++;
+            for (int b = 0; b < n; b++)
+                if (group[b] < 0 && fabs(g_gx[a] - g_gx[b]) < jx && fabs(g_gy[a] - g_gy[b]) < jy) {
+                    group[b] = (int16_t)g;
+                    stack[sp++] = (int16_t)b;
+                }
+        }
+        if (cnt > best_n)
+            best_n = cnt, best = g;
+    }
+    e->n = best_n;
+    e->pitch = 0;
+    if (!best_n)
+        return;
+    double rows[MAX_TEXT_ROWS], merge = box_h > 40 ? ROW_MERGE * box_h : 4.0;
+    int nrows = 0, first = 1;
+    for (int i = 0; i < n; i++) {
+        if (group[i] != best)
+            continue;
+        double x = g_gx[i], y = g_gy[i];
+        if (first || x < e->lo)
+            e->lo = x;
+        if (first || x > e->hi)
+            e->hi = x;
+        if (first || y < e->top)
+            e->top = y;
+        if (first || y > e->bot)
+            e->bot = y;
+        first = 0;
+        int r = 0;
+        while (r < nrows && fabs(rows[r] - y) >= merge)
+            r++;
+        if (r == nrows && nrows < MAX_TEXT_ROWS)
+            rows[nrows++] = y;
+    }
+    for (int i = 0; i < nrows; i++)
+        for (int j = 0; j < nrows; j++) {
+            double d = rows[j] - rows[i];
+            if (d > merge && (e->pitch == 0 || d < e->pitch))
+                e->pitch = d;
+        }
+}
 static int g_box_narrowed;
-static int32_t g_box_left, g_box_right, g_box_new_left, g_box_new_right;
+static int32_t g_box_left, g_box_right, g_box_bottom, g_box_new_left, g_box_new_right, g_box_new_bottom;
 static int g_box_logged;
 static int g_in_dialog; /* inside one of the dialogue routines */
 
-/* Screen x (pixels) of the object being sent to viewport attributes `attr`; 0 = can't tell. */
-static int object_screen_x(uintptr_t attr, double *px)
+/* Screen x and y (pixels) of the object being sent to viewport attributes `attr`; 0 = can't tell. */
+static int object_screen_xy(uintptr_t attr, double *px, double *py)
 {
     int ok = 1;
     uintptr_t ctx = rd32(attr + VP_CONTEXT, &ok);
@@ -128,10 +209,13 @@ static int object_screen_x(uintptr_t attr, double *px)
     const volatile float *L = (const volatile float *)(cm + MAT_LIN);
     const volatile float *T = (const volatile float *)(cm + MAT_POS);
     double x = T[0] + L[0] * t[0] + L[3] * t[1] + L[6] * t[2];
+    double y = T[1] + L[1] * t[0] + L[4] * t[1] + L[7] * t[2];
     double z = T[2] + L[2] * t[0] + L[5] * t[1] + L[8] * t[2];
     if (!(z > 0.01))
         return 0;
-    *px = rdf(cam + CAM_CENTER_X) + x / z * (w * 0.5) / tan(fx * 0.5);
+    double scale = (w * 0.5) / tan(fx * 0.5); /* square pixels: the same scale both ways */
+    *px = rdf(cam + CAM_CENTER_X) + x / z * scale;
+    *py = rdf(cam + CAM_CENTER_Y) - y / z * scale;
     return 1;
 }
 
@@ -141,16 +225,19 @@ static void box_restore(void)
         return;
     *(volatile int32_t *)(ADDR_TEXT_VP + VP_LEFT) = g_box_left;
     *(volatile int32_t *)(ADDR_TEXT_VP + VP_RIGHT) = g_box_right;
+    *(volatile int32_t *)(ADDR_TEXT_VP + VP_BOTTOM) = g_box_bottom;
     g_box_narrowed = 0;
 }
 
-/* The game is about to draw the dialogue box (if *out comes back non-zero): fit its edges to the text. */
+/* The game is about to draw the dialogue box (if *out comes back non-zero): fit its edges to the text. The top
+   stays where the game puts it (the text hangs from it); the bottom comes up to leave the same space under the
+   text as there is above it, never lower than the game's own bottom. Text reaching past the box (scrolled, or
+   cut off at the bottom) keeps the game's height. Half a line is added under the last line for descenders. */
 static void box_fit(uint32_t *out)
 {
     if (g_box_narrowed)
         return; /* the box drawing itself asks again (0x446500 -> 0x445BC0): keep the narrowed edges */
     int n = g_text_n;
-    double lo = g_text_min, hi = g_text_max;
     g_text_n = 0;
     if (g_box_logged < 3 && (!n || !mem_ok((uintptr_t)out, 4, READ_FLAGS) || !*out)) {
         g_box_logged++;
@@ -161,25 +248,46 @@ static void box_fit(uint32_t *out)
         return;
     volatile int32_t *vp = (volatile int32_t *)ADDR_TEXT_VP;
     int32_t left = vp[VP_LEFT / 4], right = vp[VP_RIGHT / 4];
-    int32_t h = vp[VP_BOTTOM / 4] - vp[VP_TOP / 4];
+    int32_t top = vp[VP_TOP / 4], bottom = vp[VP_BOTTOM / 4];
+    int32_t h = bottom - top;
+    text_extent_t e;
+    text_extent(n, right - left, h, &e);
+    double lo = e.lo, hi = e.hi, ty = e.top, by = e.bot, pitch = e.pitch;
     double pad = cfg.box_pad * (h > 0 ? h : 0);
     int32_t nl = (int32_t)floor(lo - pad), nr = (int32_t)ceil(hi + pad);
     if (nl < left)
         nl = left;
     if (nr > right)
         nr = right;
-    if (nr - nl < 8 || (nl == left && nr == right))
+    if (nr - nl < 8)
+        nl = left, nr = right;
+    int32_t nb = bottom;
+    if (ty >= top && by <= bottom) {
+        if (pitch <= 0)
+            pitch = LINE_GUESS * h;
+        nb = (int32_t)ceil(by + 0.5 * pitch + (ty - top));
+        if (nb > bottom)
+            nb = bottom;
+        if (nb - top < 8)
+            nb = bottom;
+    }
+    if (nl == left && nr == right && nb == bottom)
         return;
     g_box_left = left;
     g_box_right = right;
+    g_box_bottom = bottom;
     g_box_new_left = nl;
     g_box_new_right = nr;
+    g_box_new_bottom = nb;
     vp[VP_LEFT / 4] = nl;
     vp[VP_RIGHT / 4] = nr;
+    vp[VP_BOTTOM / 4] = nb;
     g_box_narrowed = 1;
     if (g_box_logged < 3) { /* the first few per load, to confirm it works */
         g_box_logged++;
-        tlog("hud: dialogue box %d..%d -> %d..%d (text %.0f..%.0f, %d glyphs)", left, right, nl, nr, lo, hi, n);
+        tlog("hud: dialogue box x %d..%d -> %d..%d, y %d..%d -> %d..%d (text x %.0f..%.0f y %.0f..%.0f, %d of %d glyphs)",
+             left, right, nl, nr, top, bottom, top, nb, lo, hi, ty, by, e.n, n);
+        tlog("hud: dialogue text line spacing %.0f px", pitch);
     }
 }
 
@@ -329,23 +437,26 @@ static int hud_hook(uint32_t addr, uint32_t *args, game_fn_t orig, uint32_t *ret
         return 1;
     }
     if (addr == ADDR_BOX_EDGES) {
-        if (g_box_narrowed && (int32_t)args[0] == g_box_new_left && (int32_t)args[1] == g_box_new_right) {
+        if (g_box_narrowed && (int32_t)args[0] == g_box_new_left && (int32_t)args[1] == g_box_new_right &&
+            (int32_t)args[3] == g_box_new_bottom) {
             args[0] = (uint32_t)g_box_left;
             args[1] = (uint32_t)g_box_right;
+            args[3] = (uint32_t)g_box_bottom;
         }
         box_restore();
         return 0;
     }
     if (addr != ADDR_SEND_OBJECT)
         return 0;
-    if (cfg.fit_box && g_in_dialog > 0 && g_in_text > 0) { /* a glyph of the dialogue text */
-        double px;
-        if (object_screen_x(args[0], &px)) {
-            if (!g_text_n || px < g_text_min)
-                g_text_min = px;
-            if (!g_text_n || px > g_text_max)
-                g_text_max = px;
-            g_text_n++;
+    /* a glyph drawn by a dialogue routine. HUD items drawn as text while one runs (the Look mode camera icon)
+       are taken back out below, where this module moves them out to the side or holds them for a frame. */
+    int glyph = -1;
+    if (cfg.fit_box && g_in_dialog > 0 && g_in_text > 0) {
+        double px, py;
+        if (g_text_n < MAX_GLYPHS && object_screen_xy(args[0], &px, &py)) {
+            g_gx[g_text_n] = (float)px;
+            g_gy[g_text_n] = (float)py;
+            glyph = g_text_n++;
         }
     }
     int ok = 1;
@@ -418,6 +529,8 @@ static int hud_hook(uint32_t addr, uint32_t *args, game_fn_t orig, uint32_t *ret
     /* new on screen and outside the middle: wait a frame to know its cluster rather than flash at the 4:3 spot
        (no caller of the draw function uses its result) */
     if (!in_menu && in_middle < 0 && fabs(ndc43) > cfg.center_zone && g_frames > 1 && !drawn_in(g_cur ^ 1, args[1])) {
+        if (glyph >= 0 && glyph == g_text_n - 1)
+            g_text_n--;
         *ret = 0;
         return 1;
     }
@@ -462,6 +575,8 @@ static int hud_hook(uint32_t addr, uint32_t *args, game_fn_t orig, uint32_t *ret
     }
     if (dx == 0)
         return 0;
+    if (glyph >= 0 && glyph == g_text_n - 1)
+        g_text_n--; /* a HUD item, not the dialogue */
 
     /* world-space delta that moves the object by dx along the camera's x: rows of the 3x3 (inverse rotation) */
     double n = (double)L[0] * L[0] + (double)L[3] * L[3] + (double)L[6] * L[6];
