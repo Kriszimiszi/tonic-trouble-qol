@@ -48,6 +48,17 @@ static struct {
     int sync_cam_position;  /* also write the position (0 = direction only; the game keeps its own position) */
     int trace_cam_writes;   /* research aid: log which game code writes the camera position (3 s) */
     int camera_collision;   /* sweep the game's camera collision sphere along our line of sight */
+    /* Climb: a wall close behind Ed would pull the camera into him; instead raise (or lower) the view to the
+       nearest height angle whose line of sight is open */
+    int sweep_ed_sector;     /* also sweep against the walls of Ed's sector (the game camera's own can be far away) */
+    int ed_collision;        /* also sweep Ed's own collision sphere along the line (walls the camera ignores) */
+    double ed_sphere_height; /* height of Ed's collision sphere above his matrix (measured 1.3) */
+    int diag_vk;             /* research aid: key that logs a collision diagnosis of the current view (0 = off) */
+    int climb;
+    double climb_block;      /* the line counts as blocked when it is open for less than this (units) */
+    double climb_step_deg;   /* height angle step of the search */
+    double climb_min_deg, climb_max_deg; /* height angle limits of the search (also within PitchMin/MaxDeg) */
+    double climb_in_s, climb_out_s;      /* easing time into a climb and back out of it */
     int sync_game_camera;   /* write the drawn camera pose back into the game's camera object, so Ed's
                                controls (and its wall checks) work from the camera you see */
     /* Look mode (first person): the mouse turns Ed (the game's view follows him) and tilts the view */
@@ -91,6 +102,23 @@ static void load_config(void)
     cfg.sync_cam_position = ini_int(SECTION, "SyncCameraPosition", 0);
     cfg.trace_cam_writes = ini_int(SECTION, "TraceCameraWrites", 0);
     cfg.camera_collision = ini_int(SECTION, "CameraCollision", 1);
+    cfg.sweep_ed_sector = ini_int(SECTION, "SweepEdSector", 1);
+    cfg.ed_collision = ini_int(SECTION, "EdCollision", 1);
+    cfg.ed_sphere_height = ini_double(SECTION, "EdSphereHeight", 1.3);
+    cfg.diag_vk = ini_int(SECTION, "CollisionDiagnoseKey", 0);
+    cfg.climb = ini_int(SECTION, "Climb", 1);
+    cfg.climb_block = ini_double(SECTION, "ClimbBlockDistance", 1.6);
+    cfg.climb_step_deg = ini_double(SECTION, "ClimbStepDeg", 11.5);
+    cfg.climb_min_deg = ini_double(SECTION, "ClimbMinDeg", -20.0);
+    cfg.climb_max_deg = ini_double(SECTION, "ClimbMaxDeg", 77.0);
+    cfg.climb_in_s = ini_double(SECTION, "ClimbInSeconds", 0.25);
+    cfg.climb_out_s = ini_double(SECTION, "ClimbOutSeconds", 0.8);
+    if (cfg.climb_step_deg < 1.0)
+        cfg.climb_step_deg = 1.0;
+    if (cfg.climb_max_deg > 89.0)
+        cfg.climb_max_deg = 89.0;
+    if (cfg.climb_min_deg < -89.0)
+        cfg.climb_min_deg = -89.0;
     cfg.mouse_look = ini_int(SECTION, "MouseLook", 1);
     cfg.look_sens_deg = ini_double(SECTION, "LookSensitivity", cfg.sens_deg);
     cfg.look_pitch_min_deg = ini_double(SECTION, "LookPitchMinDeg", -80.0);
@@ -220,13 +248,21 @@ static double wrap_pi(double a) /* to [-pi, pi) */
     return a - 3.141592653589793;
 }
 
-/* Direct camera pose from the current pivot, distance, drawn yaw and mouse pitch.
-   Y from the pivot to the camera, X horizontal to the side, Z = X x Y (camera up), C = position. */
-static void direct_pose(double X[3], double Y[3], double Z[3], double C[3], double dist)
+/* The camera's height angle from the default and the mouse tilt, within PitchMin/MaxDeg (radians) */
+static double direct_elevation(void)
 {
     double lo = cfg.pitch_min_deg * DEG, hi = cfg.pitch_max_deg * DEG;
     double e = cfg.base_pitch_deg * DEG + g_tilt;
-    e = e < lo ? lo : e > hi ? hi : e;
+    return e < lo ? lo : e > hi ? hi : e;
+}
+
+/* Direct camera pose from the current pivot, distance, drawn yaw and mouse pitch, plus 'climb' (radians,
+   added to the height angle; 0 = none). Y from the pivot to the camera, X horizontal to the side,
+   Z = X x Y (camera up), C = position. */
+static void direct_pose(double X[3], double Y[3], double Z[3], double C[3], double dist, double climb)
+{
+    double e = direct_elevation() + climb;
+    e = e < -89.0 * DEG ? -89.0 * DEG : e > 89.0 * DEG ? 89.0 * DEG : e;
     double cy = cos(g_view_yaw), sy = sin(g_view_yaw), ce = cos(e), se = sin(e);
     Y[0] = ce * cy;
     Y[1] = ce * sy;
@@ -251,6 +287,11 @@ static DWORD g_coll_log_tick, g_approach_tick;
 static unsigned g_sweep_hits, g_sweep_calls, g_sweep_log_n; /* camera collision sweeps (5 s log line) */
 static DWORD g_sweep_log_tick;
 static double g_sweep_tmin = 1.0;
+/* climb (not kept across reloads: it settles again within a second) */
+static double g_climb, g_climb_target; /* height angle added now / being eased towards (radians) */
+static unsigned g_climb_frames, g_climb_starts, g_climb_none;
+static unsigned g_ed_sphere_hits; /* camera hits found only by Ed's sphere (5 s log line) */
+static unsigned g_ed_sector_hits; /* camera hits found only in Ed's sector (5 s log line) */
 static uint8_t g_sweep_last[0x80]; /* last hit's result block, for the log */
 static int write_game_camera(uintptr_t cam_m, uintptr_t actor, const double X[3], const double Y[3],
                              const double Z[3], const double C[3])
@@ -317,6 +358,14 @@ static void report_stats(void)
     if (g_sweep_calls)
         tlog("    camera collision: %u sweeps, %u hits, closest %.2f of the way", g_sweep_calls, g_sweep_hits,
              g_sweep_hits ? g_sweep_tmin : 1.0);
+    if (g_climb_frames || g_climb_none)
+        tlog("    climb: %u frames climbed (%u starts), %u blocked frames with no open height, now %+.1f deg",
+             g_climb_frames, g_climb_starts, g_climb_none, g_climb / DEG);
+    g_climb_frames = g_climb_starts = g_climb_none = 0;
+    if (g_ed_sector_hits || g_ed_sphere_hits)
+        tlog("    camera collision: nearest hit from Ed's sector %u times, from Ed's sphere %u times", g_ed_sector_hits,
+             g_ed_sphere_hits);
+    g_ed_sector_hits = g_ed_sphere_hits = 0;
     g_sweep_calls = g_sweep_hits = g_sweep_log_n = 0;
     g_sweep_tmin = 1.0;
     g_local_syncs = g_coll_rejected = g_coll_log_n = 0; /* up to 50 wall-check lines per 5 s */
@@ -794,7 +843,7 @@ static void on_mouse_frame(LONG dx, LONG dy)
        frame's view (new mouse turn and tilt) into its camera now: Ed steers by it this same frame. */
     if (cfg.direct_camera && cfg.sync_game_camera && S->have_piv) {
         double X[3], Y[3], Z[3], C[3];
-        direct_pose(X, Y, Z, C, cfg.cam_distance); /* full distance: see build_direct_view */
+        direct_pose(X, Y, Z, C, cfg.cam_distance, 0.0); /* full distance: see build_direct_view */
         if (write_game_camera(cam_m, actor, X, Y, Z, C))
             S->early_syncs++;
     }
@@ -935,9 +984,82 @@ static double smooth_damp(double cur, double target, double *vel, double tau, do
 static const uint8_t SWEEP_SIG[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x70, 0xA0, 0xC0, 0xD6, 0x8B, 0x00};
 static int g_sweep_ok = -1; /* -1 not checked yet, 0 no, 1 yes */
 
-/* 1 and *t = fraction (0..1) of the way from 'from' to 'to' where the camera's sphere hits something,
-   0 = clear, -1 = not available */
-static int camera_sweep(uintptr_t cam, uintptr_t cam_m, const double from[3], const double to[3], double *t)
+/* the sweep's two matrices: the object's own, moved to 'from' and to 'to' */
+static void sweep_matrices(uint8_t m0[0x80], uint8_t m1[0x80], uintptr_t obj_m, const double from[3],
+                           const double to[3])
+{
+    memset(m0, 0, 0x80);
+    memcpy(m0, (const void *)obj_m, 0x58);
+    memcpy(m1, m0, 0x80);
+    float a[3] = {(float)from[0], (float)from[1], (float)from[2]};
+    float b[3] = {(float)to[0], (float)to[1], (float)to[2]};
+    memcpy(m0 + 4, a, sizeof a);
+    memcpy(m1 + 4, b, sizeof b);
+}
+
+/* The sweep above tests only the walls of the object's own sector and the sectors that one lists: first it
+   updates the object's sector from where the object really is ([obj+0x24]). The game's camera can sit far from
+   Ed (seen: 18 units away, stuck, in another sector), so walls by Ed were missed and the view went through
+   them. Its static pass can be run on its own with another sector: reset 0x4602B0, pass 0x43C8B0(sector, object,
+   from, to, 1), result 0x460360(res) (returns 1 on a hit; res+0 = fraction). A sector is [[[obj+4]+0x24]+4].
+   Nothing is written to the game's objects. */
+#define ADDR_COLL_RESET  0x4602B0u
+#define ADDR_COLL_PASS   0x43C8B0u
+#define ADDR_COLL_RESULT 0x460360u
+static const uint8_t COLL_RESET_SIG[] = {0x33, 0xC0, 0xC7, 0x05, 0xC0, 0xF0, 0x50, 0x00, 0x00, 0x00, 0x00, 0x40};
+static const uint8_t COLL_PASS_SIG[] = {0x53, 0x55, 0x56, 0x57, 0xE8, 0x37, 0x40, 0xFE, 0xFF};
+static const uint8_t COLL_RESULT_SIG[] = {0x55, 0x8B, 0xEC, 0x51, 0xA0, 0xF0, 0xF0, 0x50, 0x00};
+static int g_sector_sweep_ok = -1;
+
+static uintptr_t object_sector(uintptr_t obj)
+{
+    int ok = 1;
+    uintptr_t rec = rd32(rd32(obj + 4, &ok) + 0x24, &ok);
+    uintptr_t sec = ok ? rd32(rec + 4, &ok) : 0;
+    return ok ? sec : 0;
+}
+
+/* 1 and *t = hit fraction, 0 = clear, -1 = not available */
+static int sector_sweep(uintptr_t sector, uintptr_t obj, uintptr_t obj_m, const double from[3], const double to[3],
+                        double *t)
+{
+    if (g_sector_sweep_ok < 0) {
+        g_sector_sweep_ok =
+            mem_ok(ADDR_COLL_RESET, sizeof COLL_RESET_SIG, READ_FLAGS) &&
+            memcmp((const void *)ADDR_COLL_RESET, COLL_RESET_SIG, sizeof COLL_RESET_SIG) == 0 &&
+            mem_ok(ADDR_COLL_PASS, sizeof COLL_PASS_SIG, READ_FLAGS) &&
+            memcmp((const void *)ADDR_COLL_PASS, COLL_PASS_SIG, sizeof COLL_PASS_SIG) == 0 &&
+            mem_ok(ADDR_COLL_RESULT, sizeof COLL_RESULT_SIG, READ_FLAGS) &&
+            memcmp((const void *)ADDR_COLL_RESULT, COLL_RESULT_SIG, sizeof COLL_RESULT_SIG) == 0;
+        tlog("camera collision: sector sweep routines %s", g_sector_sweep_ok ? "found" : "NOT found (different exe?)");
+    }
+    if (!g_sector_sweep_ok || !sector || !mem_ok(sector, 4, READ_FLAGS) || !mem_ok(obj_m, 0x58, READ_FLAGS) ||
+        !mem_ok(obj, 0x30, READ_FLAGS))
+        return -1;
+    uint8_t m0[0x80] __attribute__((aligned(16))), m1[0x80] __attribute__((aligned(16)));
+    uint8_t res[0x80] __attribute__((aligned(16)));
+    sweep_matrices(m0, m1, obj_m, from, to);
+    memset(res, 0, sizeof res);
+    typedef void(__cdecl * reset_fn)(void);
+    typedef void(__cdecl * pass_fn)(uintptr_t sector, uintptr_t obj, void *m_from, void *m_to, int mode);
+    typedef char(__cdecl * result_fn)(void *res);
+    ((reset_fn)ADDR_COLL_RESET)();
+    ((pass_fn)ADDR_COLL_PASS)(sector, obj, m0, m1, 1);
+    char hit = ((result_fn)ADDR_COLL_RESULT)(res);
+    g_sweep_calls++;
+    if (!hit)
+        return 0;
+    float r;
+    memcpy(&r, res, sizeof r);
+    if (!(r >= 0.0f && r <= 1.0f))
+        return 0;
+    *t = r;
+    return 1;
+}
+
+/* 1 and *t = fraction (0..1) of the way from 'from' to 'to' where the object's sphere hits something,
+   0 = clear, -1 = not available. obj_m = a matrix of the object, used for its orientation. */
+static int object_sweep(uintptr_t cam, uintptr_t cam_m, const double from[3], const double to[3], double *t)
 {
     if (g_sweep_ok < 0) {
         g_sweep_ok = mem_ok(ADDR_SWEEP, sizeof SWEEP_SIG, READ_FLAGS) &&
@@ -948,13 +1070,7 @@ static int camera_sweep(uintptr_t cam, uintptr_t cam_m, const double from[3], co
         return -1;
     uint8_t m0[0x80] __attribute__((aligned(16))), m1[0x80] __attribute__((aligned(16)));
     uint8_t out[0x100] __attribute__((aligned(16)));
-    memset(m0, 0, sizeof m0);
-    memcpy(m0, (const void *)cam_m, 0x58);
-    memcpy(m1, m0, sizeof m1);
-    float a[3] = {(float)from[0], (float)from[1], (float)from[2]};
-    float b[3] = {(float)to[0], (float)to[1], (float)to[2]};
-    memcpy(m0 + 4, a, sizeof a);
-    memcpy(m1 + 4, b, sizeof b);
+    sweep_matrices(m0, m1, cam_m, from, to);
     memset(out, 0, sizeof out);
     typedef int(__cdecl * sweep_fn)(void *out, void *obj, void *m_from, void *m_to);
     int hit = ((sweep_fn)ADDR_SWEEP)(out, (void *)cam, m0, m1);
@@ -969,6 +1085,145 @@ static int camera_sweep(uintptr_t cam, uintptr_t cam_m, const double from[3], co
     g_sweep_hits++;
     memcpy(g_sweep_last, out, sizeof g_sweep_last);
     return 1;
+}
+
+/* The camera's collision sphere: its own sector's walls, and (SweepEdSector) those of Ed's sector too.
+   Some walls let the camera's sphere through at every height while Ed's collides with them (seen 2026-12-04:
+   the camera sphere clear from 1 below to 2 above the look point, Ed's hitting the same wall even at floor
+   height), so (EdCollision) Ed's own sphere is swept along the same line as well: his matrix lowered by
+   EdSphereHeight, so the sphere's centre follows the line. It reports only surfaces it moves into, not ones it
+   starts touching and moves away from or along (checked the same day), so Ed standing at a wall beside the
+   line does not pull the camera in. Nearest hit wins. */
+static int camera_sweep(uintptr_t cam, uintptr_t cam_m, const double from[3], const double to[3], double *t)
+{
+    double t1 = 1.0;
+    int r = object_sweep(cam, cam_m, from, to, &t1);
+    if (r < 0)
+        return r;
+    int best = r == 1;
+    double tb = r == 1 ? t1 : 1.0;
+    int ok = 1;
+    uintptr_t ed = rd32(ADDR_PLAYER, &ok);
+    if (!ok || !ed)
+        ed = 0;
+    if (cfg.sweep_ed_sector && ed) {
+        uintptr_t sec = object_sector(ed);
+        double t2 = 1.0;
+        if (sec && sec != object_sector(cam) && sector_sweep(sec, cam, cam_m, from, to, &t2) == 1 && t2 < tb) {
+            if (!best)
+                g_sweep_hits++;
+            best = 1;
+            tb = t2;
+            g_ed_sector_hits++;
+        }
+    }
+    if (cfg.ed_collision && ed) {
+        uintptr_t ed_m = rd32(ed + 0x24, &ok);
+        double a[3] = {from[0], from[1], from[2] - cfg.ed_sphere_height};
+        double b[3] = {to[0], to[1], to[2] - cfg.ed_sphere_height};
+        double t3 = 1.0;
+        if (ok && object_sweep(ed, ed_m, a, b, &t3) == 1 && t3 < tb) {
+            if (!best)
+                g_sweep_hits++;
+            best = 1;
+            tb = t3;
+            g_ed_sphere_hits++;
+        }
+    }
+    if (best)
+        *t = tb;
+    return best;
+}
+
+/* Research aid (CollisionDiagnoseKey): one log entry about the line from the pivot to the full-distance camera,
+   swept several ways, to tell why a wall is missed: the camera's sphere both ways (one-sided surfaces, or a start
+   inside a surface), and Ed's sphere (a different object, so a different sector and collide list). */
+static void diag_line(const char *what, int r, double t, double len, int detail)
+{
+    if (r < 0) {
+        tlog("    %s: not available", what);
+    } else if (r == 0) {
+        tlog("    %s: clear", what);
+    } else if (!detail) {
+        tlog("    %s: HIT at %.2f of the way (%.2f units)", what, t, t * len);
+    } else {
+        float nrm[3], pt[3];
+        memcpy(nrm, g_sweep_last + 0x0C, sizeof nrm);
+        memcpy(pt, g_sweep_last + 0x18, sizeof pt);
+        tlog("    %s: HIT at %.2f of the way (%.2f units; kind %lu, normal %.2f %.2f %.2f, point %.2f %.2f %.2f)", what,
+             t, t * len, *(DWORD *)g_sweep_last, nrm[0], nrm[1], nrm[2], pt[0], pt[1], pt[2]);
+    }
+}
+
+static void collision_diagnose(uintptr_t cam, uintptr_t cam_m, const double piv[3], const double C0[3],
+                               const double P[3])
+{
+    double len = sqrt((C0[0] - piv[0]) * (C0[0] - piv[0]) + (C0[1] - piv[1]) * (C0[1] - piv[1]) +
+                      (C0[2] - piv[2]) * (C0[2] - piv[2]));
+    tlog("collision diagnosis: look point %.2f %.2f %.2f, camera wanted at %.2f %.2f %.2f, drawn distance %.2f, "
+         "game camera at %.2f %.2f %.2f",
+         piv[0], piv[1], piv[2], C0[0], C0[1], C0[2], S->dist_cur, P[0], P[1], P[2]);
+    double t = 1.0;
+    int r = camera_sweep(cam, cam_m, piv, C0, &t);
+    diag_line("camera sphere, look point -> camera (both sectors)", r, t, len, 0);
+    t = 1.0;
+    r = camera_sweep(cam, cam_m, C0, piv, &t);
+    diag_line("camera sphere, camera -> look point (both sectors)", r, t, len, 0);
+    int ok = 1;
+    uintptr_t ed = rd32(ADDR_PLAYER, &ok);
+    uintptr_t ed_m = ok ? rd32(ed + 0x24, &ok) : 0;
+    if (ok && ed) {
+        uintptr_t es = object_sector(ed), cs = object_sector(cam);
+        tlog("    sectors: Ed %08lX, game camera %08lX%s", (unsigned long)es, (unsigned long)cs,
+             es == cs ? " (same)" : "");
+        t = 1.0;
+        r = sector_sweep(es, cam, cam_m, piv, C0, &t);
+        diag_line("camera sphere in Ed's sector only, look point -> camera", r, t, len, 0);
+        /* the same line moved up and down: is the wall there only at some heights? */
+        static const double DZ[] = {-1.0, -0.5, 0.5, 1.0, 1.5, 2.0};
+        for (unsigned i = 0; i < sizeof DZ / sizeof DZ[0]; i++) {
+            double a[3] = {piv[0], piv[1], piv[2] + DZ[i]}, b[3] = {C0[0], C0[1], C0[2] + DZ[i]};
+            char what[80];
+            t = 1.0;
+            r = camera_sweep(cam, cam_m, a, b, &t);
+            snprintf(what, sizeof what, "camera sphere, line moved %+.1f up", DZ[i]);
+            diag_line(what, r, t, len, 0);
+        }
+        /* Ed's own spheres sit above his matrix: the same line with Ed's matrix lowered so they start at the
+           look point's height */
+        for (int k = 0; k < 2; k++) {
+            double dz = k ? -1.3 : -0.65;
+            double a[3] = {piv[0], piv[1], piv[2] + dz}, b[3] = {C0[0], C0[1], C0[2] + dz};
+            char what[80];
+            t = 1.0;
+            r = object_sweep(ed, ed_m, a, b, &t);
+            snprintf(what, sizeof what, "Ed's sphere, line moved %+.2f up", dz);
+            diag_line(what, r, t, len, 1);
+        }
+        /* Ed's sphere starts touching a wall he stands at: does a sweep moving away from it (and along it) still
+           report the wall? If not, Ed's sphere can stand in for the camera's at walls the camera ignores. */
+        {
+            double a[3] = {piv[0], piv[1], piv[2] - 1.3};
+            double d[3] = {C0[0] - piv[0], C0[1] - piv[1], C0[2] - piv[2]};
+            double away[3] = {a[0] - d[0], a[1] - d[1], a[2] + d[2]};
+            double side[3] = {a[0] - d[1], a[1] + d[0], a[2]};
+            double side2[3] = {a[0] + d[1], a[1] - d[0], a[2]};
+            t = 1.0;
+            r = object_sweep(ed, ed_m, a, away, &t);
+            diag_line("Ed's sphere at the look point's height, mirrored line (away from the camera)", r, t, len, 1);
+            t = 1.0;
+            r = object_sweep(ed, ed_m, a, side, &t);
+            diag_line("Ed's sphere at the look point's height, sideways left", r, t, len, 1);
+            t = 1.0;
+            r = object_sweep(ed, ed_m, a, side2, &t);
+            diag_line("Ed's sphere at the look point's height, sideways right", r, t, len, 1);
+        }
+        t = 1.0;
+        r = object_sweep(ed, ed_m, piv, C0, &t);
+        diag_line("Ed's sphere, look point -> camera", r, t, len, 1);
+    } else {
+        tlog("    Ed's sphere: Ed not found");
+    }
 }
 
 /* Aim height for the direct camera's pivot. The game's settings give 1.35 in play, but 0 while a dialogue box
@@ -993,6 +1248,41 @@ static double direct_aim_height(uintptr_t set1)
         tlog("  direct camera: game aim height %.2f (dialogue?), keeping %.2f", h, g_aim_good);
     }
     return g_aim_good;
+}
+
+/* How far the line of sight from the pivot is open at height angle 'climb' above the current one
+   (units, up to CameraDistance), or -1 if the sweep is not available. */
+static double climb_open(uintptr_t cam, uintptr_t cam_m, double climb)
+{
+    double X[3], Y[3], Z[3], C[3], t = 1.0;
+    direct_pose(X, Y, Z, C, cfg.cam_distance, climb);
+    int hit = camera_sweep(cam, cam_m, S->piv, C, &t);
+    if (hit < 0)
+        return -1.0;
+    return hit ? t * cfg.cam_distance : cfg.cam_distance;
+}
+
+/* The climb for a blocked line of sight: the nearest height angle step, up first, whose line is open for
+   ClimbBlockDistance, within ClimbMin/MaxDeg and PitchMin/MaxDeg. 0 = none found (the pull-in handles it). */
+static double climb_search(uintptr_t cam, uintptr_t cam_m)
+{
+    double e0 = direct_elevation(), step = cfg.climb_step_deg * DEG;
+    double lo = (cfg.climb_min_deg > cfg.pitch_min_deg ? cfg.climb_min_deg : cfg.pitch_min_deg) * DEG;
+    double hi = (cfg.climb_max_deg < cfg.pitch_max_deg ? cfg.climb_max_deg : cfg.pitch_max_deg) * DEG;
+    for (int k = 1; k <= 16; k++) {
+        int tried = 0;
+        for (int dir = 1; dir >= -1; dir -= 2) {
+            double c = dir * k * step;
+            if (e0 + c > hi || e0 + c < lo)
+                continue;
+            tried = 1;
+            if (climb_open(cam, cam_m, c) >= cfg.climb_block)
+                return c;
+        }
+        if (!tried)
+            break;
+    }
+    return 0.0;
 }
 
 /* Direct camera: build the whole gameplay view from the mouse and Ed's position.
@@ -1057,7 +1347,7 @@ static void build_direct_view(uint8_t *view, uintptr_t set1, uintptr_t cam_m, ui
        (well inside its own wanted distance at +0x30), eased back out afterwards */
     double want = cfg.cam_distance;
     double X0[3], Y0[3], Z0[3], C0[3];
-    direct_pose(X0, Y0, Z0, C0, cfg.cam_distance);
+    direct_pose(X0, Y0, Z0, C0, cfg.cam_distance, 0.0);
     /* Ed running towards the camera: the game then swings its own camera round to get behind him,
        through or past him, so its distance says nothing about walls. Measured from the pivot's
        velocity along our line of sight; held 0.5 s after, while the game's swing settles. */
@@ -1070,6 +1360,8 @@ static void build_direct_view(uint8_t *view, uintptr_t set1, uintptr_t cam_m, ui
     }
     int approaching = g_approach_tick && GetTickCount() - g_approach_tick < 500;
     int swept = -1;
+    double base_open = cfg.cam_distance; /* how far the line of sight is open at the mouse's height angle */
+    uintptr_t sweep_cam = 0;
     if (cfg.camera_collision) {
         /* modern 'spring arm': sweep the game camera's own collision sphere from the point the camera looks
            at out to where the camera should be; stop it where it first touches something */
@@ -1077,8 +1369,10 @@ static void build_direct_view(uint8_t *view, uintptr_t set1, uintptr_t cam_m, ui
         uintptr_t cam = rd32(rd32(ADDR_CAM_SLOTS, &ok), &ok);
         double t = 1.0;
         swept = ok ? camera_sweep(cam, cam_m, S->piv, C0, &t) : -1;
+        sweep_cam = cam;
         if (swept == 1) {
             want = t * cfg.cam_distance;
+            base_open = want;
             S->coll_frames++;
             if (t < g_sweep_tmin)
                 g_sweep_tmin = t;
@@ -1094,6 +1388,17 @@ static void build_direct_view(uint8_t *view, uintptr_t set1, uintptr_t cam_m, ui
                      pt[1], pt[2], S->piv[0], S->piv[1], S->piv[2]);
             }
         }
+    }
+    if (cfg.diag_vk) {
+        static int diag_prev;
+        int down = (GetAsyncKeyState(cfg.diag_vk) & 0x8000) != 0;
+        if (down && !diag_prev) {
+            int ok = 1;
+            uintptr_t cam = rd32(rd32(ADDR_CAM_SLOTS, &ok), &ok);
+            if (ok)
+                collision_diagnose(cam, cam_m, S->piv, C0, P);
+        }
+        diag_prev = down;
     }
     if (cfg.game_collision && swept < 0) {
         double gd = sqrt((P[0] - T[0]) * (P[0] - T[0]) + (P[1] - T[1]) * (P[1] - T[1]) +
@@ -1123,6 +1428,42 @@ static void build_direct_view(uint8_t *view, uintptr_t set1, uintptr_t cam_m, ui
             }
         }
     }
+    /* Climb: a wall close behind Ed (the line of sight open for less than ClimbBlockDistance) would put the
+       camera in him; move to the nearest open height angle instead, eased in and back out. Released once the
+       line at the mouse's own height is open again with some room to spare (no flicker at the edge). */
+    if (cfg.climb && swept >= 0) {
+        double prev = g_climb_target;
+        if (base_open < cfg.climb_block) {
+            g_climb_target = climb_search(sweep_cam, cam_m);
+            if (g_climb_target == 0.0)
+                g_climb_none++;
+        } else if (base_open >= cfg.climb_block + 0.4) {
+            g_climb_target = 0.0;
+        }
+        if (prev == 0.0 && g_climb_target != 0.0) {
+            g_climb_starts++;
+            if (g_climb_starts <= 3)
+                tlog("  climb: line of sight open only %.2f -> height angle %+.1f deg", base_open,
+                     g_climb_target / DEG);
+        }
+    } else {
+        g_climb_target = 0.0;
+    }
+    if (snap) {
+        g_climb = g_climb_target;
+    } else {
+        double tau = fabs(g_climb_target) > fabs(g_climb) ? cfg.climb_in_s : cfg.climb_out_s;
+        g_climb += (g_climb_target - g_climb) * (tau > 1e-4 ? 1.0 - exp(-dt / tau) : 1.0);
+        if (g_climb_target == 0.0 && fabs(g_climb) < 0.001)
+            g_climb = 0.0;
+    }
+    if (g_climb != 0.0) {
+        g_climb_frames++;
+        /* the distance comes from the line actually drawn */
+        double open = climb_open(sweep_cam, cam_m, g_climb);
+        if (open >= 0.0)
+            want = open;
+    }
     if (want < 0.5)
         want = 0.5;
     /* In at once (never through a wall), out slowly and only after DistanceHoldSeconds without a closer hit:
@@ -1138,7 +1479,7 @@ static void build_direct_view(uint8_t *view, uintptr_t set1, uintptr_t cam_m, ui
     }
 
     double X[3], Y[3], Z[3], C[3];
-    direct_pose(X, Y, Z, C, S->dist_cur);
+    direct_pose(X, Y, Z, C, S->dist_cur, g_climb);
 
     float vpos[3], vrot[9];
     view_from_axes(X, Y, Z, C, vpos, vrot);
@@ -1491,6 +1832,13 @@ static int camera_init(void *state)
          cfg.direct_camera, cfg.cam_distance, cfg.base_pitch_deg, cfg.follow_xy_s, cfg.follow_z_s,
          cfg.dist_return_s, cfg.dist_hold_s, cfg.follow_max_lag, cfg.glide_max_dps, cfg.camera_collision,
          cfg.game_collision);
+    tlog("camera collision: SweepEdSector %d, EdCollision %d (sphere height %.2f)", cfg.sweep_ed_sector,
+         cfg.ed_collision, cfg.ed_sphere_height);
+    if (cfg.diag_vk)
+        tlog("camera collision diagnosis on key %d", cfg.diag_vk);
+    tlog("camera climb: Climb %d, ClimbBlockDistance %.2f, ClimbStep %.1f deg, climb %.0f..%.0f deg, in %.2fs, out %.2fs",
+         cfg.climb, cfg.climb_block, cfg.climb_step_deg, cfg.climb_min_deg, cfg.climb_max_deg, cfg.climb_in_s,
+         cfg.climb_out_s);
     tlog("camera cutscenes: PauseInCutscenes %d", cfg.cine_pause);
     tlog("camera look: MouseLook %d, LookSensitivity %.3f, look pitch %.0f..%.0f deg, LookSetsCamera %d, LookKeys %d",
          cfg.mouse_look, cfg.look_sens_deg, cfg.look_pitch_min_deg, cfg.look_pitch_max_deg, cfg.look_sets_camera,

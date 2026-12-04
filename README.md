@@ -9,6 +9,7 @@ Supported: the English retail PC version (`TonicTrouble.exe` SHA256 `37631F2F…
 ### Camera
 - **Fully overhauled camera controls** with full mouse support: turn and tilt the camera around Ed with the mouse, instantly, like a modern third-person game.
 - **New camera collision:** the camera no longer clips through walls or swings through Ed. It stops at walls, floors and ceilings, so you can also look up from low down.
+- **Camera climb:** with a wall right behind Ed, the camera rises over it (or dips under a low ceiling) instead of squeezing into him.
 - **Ed runs where you look,** even right after a quick turn.
 - **Auto-return:** leave the mouse alone for a moment and the camera glides back behind Ed.
 - **Mouse look in first person (Look mode):** the mouse turns Ed and tilts the view; when you let go, the camera picks up the direction you were looking.
@@ -76,6 +77,15 @@ Each feature has its own section, with `Enabled=0` to switch it off.
 | `DistanceHoldSeconds` | 0.4 | After a wall pulled the camera in, wait this long before easing back out (stops pumping in and out past bars and ledges) |
 | `DistanceReturnSeconds` | 0.5 | Then the time to ease back out |
 | `CameraCollision` | 1 | Stop at walls by sweeping the game camera's collision sphere along your line of sight (the game's own collision routine). Takes over from `GameCollision` when available |
+| `SweepEdSector` | 1 | The wall check also covers the walls around Ed. The game only checks the area its own camera is in, which can be far from Ed, so some walls near him were missed |
+| `EdCollision` | 1 | The wall check also sweeps Ed's own collision sphere along the line of sight: some walls let the game's camera through but not Ed |
+| `EdSphereHeight` | 1.3 | Height of Ed's collision sphere above his feet (measured); leave as is |
+| `CollisionDiagnoseKey` | 0 | Research aid: key (Windows virtual-key code) that writes a collision diagnosis of the current view to `TTQoL.log`. 0 = off |
+| `Climb` | 1 | When a wall right behind Ed would pull the camera into him, the camera rises (or dips under a low ceiling) to the nearest height angle with a clear view instead. Needs `CameraCollision` |
+| `ClimbBlockDistance` | 1.6 | The view counts as blocked when it is clear for less than this many units |
+| `ClimbStepDeg` | 11.5 | Height angle step of the search |
+| `ClimbMinDeg` / `ClimbMaxDeg` | -20 / 77 | Lowest and highest height angle the climb may use (`PitchMinDeg` / `PitchMaxDeg` still apply) |
+| `ClimbInSeconds` / `ClimbOutSeconds` | 0.25 / 0.8 | Easing time into a climb and back down afterwards |
 | `GameCollision` | 1 | Fallback: pull in when the game's own camera is pushed in by a wall (under 60% of its wanted distance) |
 | `CollisionMaxAngleDeg` | 30 | Fallback only: a pull-in counts only when the game camera is within this angle of your line of sight |
 | `ApproachSpeed` | 1.5 | Fallback only: while Ed runs towards the camera faster than this (units/s), the game camera's distance is ignored (the game swings its camera round through him then). 0 = always use it |
