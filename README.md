@@ -142,6 +142,7 @@ Each feature has its own section, with `Enabled=0` to switch it off.
 | `GameAnimations` | 1 | 1 = the game still sees left / right, so Ed plays his steering animations (the game's own turning is taken back). 0 = the keys are hidden from the game while steering |
 | `Vehicles` | `IVP_Plate_forme_nourrie` | Platforms this applies to: comma-separated starts of their names in the game's data. Empty = anything Ed steers |
 | `SteerStateFirst` / `SteerStateLast` | 188 / 196 | Research: Ed's animation states in which he steers. Leave as is |
+| `TraceEdWrites` | 0 | Research aid: 1 = for 4 s after the first left / right while steering, log which game code writes Ed's matrices and heading (CPU debug registers; watches only) |
 
 ## How it works
 - **Loader (`loader\`, built as `winmm.dll`).** A proxy: all 193 winmm functions jump straight to the real system `winmm.dll`, which is how the game loads the mod. A background thread waits until the copy-protected game has unpacked itself and checks byte signatures to confirm this exact exe. It then installs two hooks:

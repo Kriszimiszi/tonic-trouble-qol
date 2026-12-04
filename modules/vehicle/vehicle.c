@@ -14,6 +14,8 @@
  * actions it turns on (Button_Left / Button_Right) are switched off instead (their keyword pointer set to NULL,
  * which the game evaluates as "not pressed", as the camera module's LookKeys does).
  *
+ * The game's steering script also turns Ed during its own turn, through the matrix builder (0x47BEA0), and Ed is
+ * drawn before the view copy; so that builder is detoured and Ed is put back right after it builds his matrix.
  * Found by experiment (docs/research/10-vehicle-research.md):
  *  - Ed rides as a child of the platform: his superobject's parent (+0x1C) is a part of it, whose parent is the
  *    platform's actor superobject. Its instance name is in its standard-game block ([[so+4]+4] + 0x48).
