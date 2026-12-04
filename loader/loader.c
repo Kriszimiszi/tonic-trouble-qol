@@ -317,7 +317,7 @@ static void install_view_hook(void)
    lock (or the original, when no core is loaded). Detours stay for the whole session, so a hot-reloaded core
    finds them in place; the original runs from a copy of its first bytes followed by a JMP back. */
 
-#define MAX_HOOKS 8
+#define MAX_HOOKS 16
 static struct {
     uint32_t addr;
     game_fn_t orig;
@@ -349,8 +349,18 @@ HOOK_THUNK(4)
 HOOK_THUNK(5)
 HOOK_THUNK(6)
 HOOK_THUNK(7)
-static const game_fn_t g_thunks[MAX_HOOKS] = {hook_thunk0, hook_thunk1, hook_thunk2, hook_thunk3,
-                                              hook_thunk4, hook_thunk5, hook_thunk6, hook_thunk7};
+HOOK_THUNK(8)
+HOOK_THUNK(9)
+HOOK_THUNK(10)
+HOOK_THUNK(11)
+HOOK_THUNK(12)
+HOOK_THUNK(13)
+HOOK_THUNK(14)
+HOOK_THUNK(15)
+static const game_fn_t g_thunks[MAX_HOOKS] = {hook_thunk0,  hook_thunk1,  hook_thunk2,  hook_thunk3,
+                                              hook_thunk4,  hook_thunk5,  hook_thunk6,  hook_thunk7,
+                                              hook_thunk8,  hook_thunk9,  hook_thunk10, hook_thunk11,
+                                              hook_thunk12, hook_thunk13, hook_thunk14, hook_thunk15};
 
 /* Called by the core during core_init, so with the core lock held. */
 static int hook_function(uint32_t addr, const uint8_t *sig, uint32_t sig_len, uint32_t steal_len)
@@ -358,7 +368,11 @@ static int hook_function(uint32_t addr, const uint8_t *sig, uint32_t sig_len, ui
     for (LONG i = 0; i < g_nhooks; i++)
         if (g_hooks[i].addr == addr)
             return 1;
-    if (!sig || sig_len > 16 || steal_len < 5 || steal_len > sig_len || g_nhooks >= MAX_HOOKS)
+    if (g_nhooks >= MAX_HOOKS) {
+        tlog("game function %08X: no detour slot left (%d in use); not hooked", addr, MAX_HOOKS);
+        return 0;
+    }
+    if (!sig || sig_len > 16 || steal_len < 5 || steal_len > sig_len)
         return 0;
     uint8_t *p = (uint8_t *)(uintptr_t)addr;
     if (!mem_ok(addr, sig_len < 8 ? 8 : sig_len, READ_FLAGS) || memcmp(p, sig, sig_len) != 0) {

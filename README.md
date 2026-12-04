@@ -23,6 +23,9 @@ Supported: the English retail PC version (`TonicTrouble.exe` SHA256 `37631F2F…
 ### Menu (`[Menu]`)
 - **Scroll arrows on the Load Save screen:** the save's name is shown as `( NAME )`, with yellow, wobbling arrows and the name standing still, so it's clear that Left and Right switch between saves. (The menu font has no `<`; its `(` and `)` look like arrows.) Only the text on screen changes; the saves and their names are untouched.
 
+### HUD (`[HUD]`)
+On a screen wider than 4:3, Tonic Trouble Fix widens the view, but the HUD keeps its 4:3 places and sits pulled in from the sides. This module moves each HUD object out by the width the screen gained, so it keeps its distance from its own edge at any resolution. Sizes don't change, and at 4:3 nothing moves. Menus, dialogue boxes and other text that spans the middle of the screen are left as they are.
+
 ## Install
 Copy `build\winmm.dll`, `build\TTQoL.dll` and `TTQoL.ini` into the game folder (for example `C:\Ubisoft\Ed`), then start the game. No game files are changed.
 
@@ -91,6 +94,14 @@ Each module has its own section, with `Enabled=0` to switch it off.
 | `Enabled` | 1 | 0 switches the Menu module off |
 | `SaveArrows` | 1 | 1 = the Load Save screen shows the save's name as `( NAME )` with yellow, wobbling arrows and a still name, a hint that Left / Right switch saves. Display only; a name too long for the box is shown as before |
 
+### `[HUD]`
+| Setting | Default | Meaning |
+|---|---|---|
+| `Enabled` | 1 | 0 switches the HUD module off (the HUD as the game draws it) |
+| `CenterZone` | 0.35 | HUD objects this close to the middle (fraction of the half-width, in the 4:3 layout) are not moved |
+| `EdgeInset` | 2 | Pulls the moved HUD back in from the screen's edges, in percent of the screen width. 0 = all the way out (the 4:3 distance from the edge); it never goes further in than the game's own place |
+| `LogObjects` | 0 | Research aid: 1 = a moment after loading, log every HUD object of one frame and how far it is moved |
+
 ## How it works
 - **Loader (`loader\`, built as `winmm.dll`).** A proxy: all 193 winmm functions jump straight to the real system `winmm.dll`, which is how the game loads the mod. A background thread waits until the copy-protected game has unpacked itself and checks byte signatures to confirm this exact exe. It then installs two hooks:
   - `GetDeviceState` on the game's DirectInput mouse, through the device's vtable, so no game code is patched;
@@ -108,6 +119,7 @@ Each module has its own section, with `Enabled=0` to switch it off.
 | `core\` | `core.c` (module runner, ini helpers) and `module.h` (the module interface) |
 | `modules\camera\` | The camera module |
 | `modules\controls\` | The Controls module (mouse buttons in the game's Controls menu) |
+| `modules\hud\` | The HUD module (HUD in the screen's corners on wide screens) |
 | `tests\` | `core_test.c` loads the core twice, as a hot reload does, and checks that module state carries over, that a mismatched interface is refused, the Controls module's binding, menu name and save conversion on a fake action, and that it takes a binding back from `TTQoL-controls.ini` after losing its state. `proxy_test.c` checks that the proxy passes winmm calls through |
 | `docs\research\` | Research notes: the camera research brief, the memory map and the controls research |
 | `TTQoL.ini` | Settings template |
