@@ -108,7 +108,7 @@ static void load_config(void)
 /* state (in the loader's block, so it survives a reload)               */
 /* ------------------------------------------------------------------ */
 
-#define STATE_MAGIC 0x54544D33u /* change when the meaning of a field changes */
+#define STATE_MAGIC 0x54544D34u /* change when the meaning of a field changes */
 
 struct camera_state {
     uint32_t magic, size;
@@ -156,6 +156,8 @@ struct camera_state {
     double look_game_pitch; /* the game's own Look pitch, last seen (radians) */
     double look_fwd0, look_fwd; /* view direction (world yaw) when first seen and last seen this Look */
     unsigned look_turns, look_mismatch, look_view_frames;
+    int returned;          /* the idle return behind Ed has happened since the last mouse move */
+    DWORD last_move_tick;  /* GetTickCount of the last mouse move on either axis */
 };
 static struct camera_state *S;
 
@@ -494,6 +496,8 @@ static void look_end(void)
     g_have_written = 0;
     g_yaw_sync = 1;
     g_last_dx_tick = GetTickCount(); /* ReturnDelaySeconds counts from here */
+    S->last_move_tick = g_last_dx_tick;
+    S->returned = 0;
     S->have_piv = 0;
     tlog("mouse look: camera placed behind the look direction (%.1f deg)", S->look_fwd / DEG);
 }
@@ -632,6 +636,23 @@ static void on_mouse_frame(LONG dx, LONG dy)
                 g_max_small_step = change;
         }
     }
+
+    /* Idle return: once per idle period, ReturnDelaySeconds after the last mouse move (either axis), glide
+       back behind Ed (game target angle 0) and to the default height (tilt 0). After that the game's own
+       swing-back is followed as above. */
+    if (dx != 0 || dy != 0) {
+        S->returned = 0;
+        S->last_move_tick = GetTickCount();
+    } else if (!S->returned && cfg.return_delay_s > 0.0 && (GetTickCount() - S->last_move_tick) / 1000.0 >= cfg.return_delay_s) {
+        S->returned = 1;
+        g_world = wrap_pi(face + behind);
+        g_omega = 0.0;
+        g_yaw_sync = 0; /* glide, no instant snap */
+        tlog("mouse idle %.1f s: camera returning behind Ed (%.1f deg) and to default height (tilt was %+.1f deg)",
+             cfg.return_delay_s, g_world / DEG, g_tilt / DEG);
+    }
+    if (S->returned)
+        g_tilt *= exp(-dt / 0.15); /* same 0.15 s glide as the yaw */
 
     g_world = wrap_pi(g_world + step);
     g_view_yaw = wrap_pi(g_view_yaw + step); /* mouse turns are drawn at once, never smoothed */
@@ -987,7 +1008,10 @@ static void apply_tilt(uint8_t *view)
     /* Instant turn: how far the game camera's actual angle around Ed is behind the mouse angle */
     double E[3] = {rdf(tgt_m + 4), rdf(tgt_m + 8), rdf(tgt_m + 12)};
     double dyaw = 0.0;
-    if (cfg.instant_turn && g_active && hypot(P[0] - E[0], P[1] - E[1]) > 0.3) {
+    /* Not with the direct camera: it draws the view from g_world itself, and the game camera keeps its own
+       position (only its direction is synced), so the gap below is a fixed offset, not a stuck camera.
+       Re-syncing to it swung the view round Ed every 2 s while the mouse was idle. */
+    if (!direct && cfg.instant_turn && g_active && hypot(P[0] - E[0], P[1] - E[1]) > 0.3) {
         double diff = wrap_pi(g_world - atan2(P[1] - E[1], P[0] - E[0]));
         if (!g_yaw_sync && fabs(diff) < 2.0 * DEG)
             g_yaw_sync = 1; /* the game camera has caught up after a Camera Angle key glide */

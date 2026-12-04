@@ -11,7 +11,7 @@ Supported: the English retail PC version (`TonicTrouble.exe` SHA256 `37631F2F…
 - **Direct camera:** the mod builds the view itself, like a modern third-person game. The camera follows Ed through a light spring, at a fixed distance.
 - **Stops at walls:** each frame the game's own camera collision sphere is swept, with the game's own collision routine, from the point the camera looks at out to where the camera should be. The camera stops where it first touches something, floors included, so you can look up from low down.
 - **Controls follow the view:** the view's direction is copied into the game's camera, so Ed runs where you look, even right after a big turn.
-- **Game keys still work:** the game's swing back behind Ed waits until you leave the mouse alone (`ReturnDelaySeconds`). Your Camera Angle and Look keys keep working.
+- **Returns behind Ed when idle:** leave the mouse alone for `ReturnDelaySeconds` and the camera glides back behind Ed at the default height, once, until you move the mouse again. Your Camera Angle and Look keys keep working.
 - **Mouse look in Look mode:** while Look (first person) is held, the mouse turns Ed left and right, and the view follows him as it does with the movement keys. It also tilts the view up and down. The movement keys no longer move the view while you look (`LookKeys`). When you let go after turning, the camera comes back behind the direction you were looking (`LookSetsCamera`).
 - **F8** switches the mouse camera on or off while you play.
 
@@ -70,7 +70,7 @@ Each module has its own section, with `Enabled=0` to switch it off.
 | `SyncGameCamera` | 1 | Copy the view's direction into the game's camera every frame, so Ed runs where the view faces |
 | `SyncLocalMatrix` | 1 | Also copy it into the camera's own (local) matrix. Without this, the movement keys point the wrong way for up to a second after big turns |
 | `SyncCameraPosition` | 0 | 1 = also copy the camera's position into the game camera. 0 = direction only; the game places its camera itself |
-| `ReturnDelaySeconds` | 4 | How long after your last mouse movement the game may start swinging the camera back behind Ed. 0 = the game's own timing. The Camera Angle key is not delayed |
+| `ReturnDelaySeconds` | 4 | How long after your last mouse movement (either direction) the camera glides back behind Ed and to the default height (`DefaultPitch`), once until you move the mouse again. The game's own swing back behind Ed is also held off until then. 0 = no return of the mod's own; the game's own timing. The Camera Angle key is not delayed |
 | `CameraAngleKey` | 100 (Num4) | Your Camera Angle key, so its swings are followed at once |
 | `InstantTurn` | 1 | Older mode only: the drawn view turns with the mouse at once, while the game camera glides after it |
 | `LeadSeconds` | 0.25 | Older mode only: how far ahead the camera aims while you turn, to cancel the game's ~0.3 s camera smoothing |
