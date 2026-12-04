@@ -136,6 +136,15 @@ Found from read-only recordings while the Look key was held with the turn and up
   - `+0x10` then counts frames held up, or frames released down.
   - The mod's `LookKeys=0` sets `+4` of those eight actions to NULL while Look is held, and puts it back afterwards.
 
+## 10. Lifts (2026-12-04, from the mod's log during one lift ride; not a dedicated experiment)
+
+- **The lift is a dynamic object to the collision sweep.** `0x43C070` reported kind 2 hits on one superobject (the lift) during the whole ride, including its underside (normal `0, 0, -1`, contact point above the look point) when the look point trailed below Ed.
+- **A lift shaft keeps the sweep busy.** About 80% of frames hit something (shaft walls as kind 1, the lift as kind 2), and the hit fraction jumped between about 0.1 and 0.9 from frame to frame. An instant pull-in with a short ease-out therefore pumps the camera in and out several times a second.
+- **The lift moved Ed up about 5–6 units/s.** A follow spring with a 0.2 s smoothing time then trails him by over a unit. The mod caps the trail (`FollowMaxLag`) and holds a pull-in before easing out (`DistanceHoldSeconds`).
+- **The game turns its camera target on the lift.** With the mouse still, the orbit target angle (`+0x40`) changed in steps of up to 20–45°, 10–20 times per 5 s. The mod caps how fast it follows such turns (`GlideMaxDegPerSec`).
+- **The aim height (`+0x2C`) read 0 now and then during the ride,** not only in dialogue. `direct_aim_height` keeps the last good value.
+- That level ran at about 30 fps (150 frames per 5 s).
+
 ## Open questions (to settle during task 3 testing)
 
 1. Does a written `+0x40` stick, or does the game reset it to 0 the moment Ed moves? The recording shows a reset to 0 on walking. The mod may need to write it every frame, or hook the code that resets it.
@@ -143,3 +152,4 @@ Found from read-only recordings while the Look key was held with the turn and up
 3. What exactly is the 34.6° offset (probably the camera's aim point versus Ed's origin)? Calibrate at runtime.
 4. The code that writes `+0x40` hasn't been located yet. A memory-write breakpoint during testing would find it.
 5. Scripted camera zones: which state flag (`+0x90..+0xA0`) marks them, so the mod can step aside?
+6. Lifts: why does the aim height (`+0x2C`) drop to 0 for a moment, and is the game's turning of its camera target on a lift a scripted camera zone or its normal swing back behind Ed?

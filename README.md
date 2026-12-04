@@ -63,7 +63,10 @@ Each module has its own section, with `Enabled=0` to switch it off.
 | `CameraDistance` | 7 | Distance from the aim point (the game's own at rest is about 6.7) |
 | `DefaultPitchDeg` | 26 | Height angle with no tilt |
 | `FollowSmoothing` / `FollowSmoothingVertical` | 0.08 / 0.2 | Spring smoothing time of the follow, in seconds (0 = locked to Ed) |
-| `DistanceReturnSeconds` | 0.3 | After a wall pulled the camera in, time to ease back out |
+| `FollowMaxLag` | 0.5 | The follow never trails Ed by more than this many units, so on lifts and moving platforms the camera rides along with him |
+| `GlideMaxDegPerSec` | 120 | Top turn speed for camera turns that don't come from the mouse (the game's own swings, Camera Angle key, idle return). 0 = no limit |
+| `DistanceHoldSeconds` | 0.4 | After a wall pulled the camera in, wait this long before easing back out (stops pumping in and out past bars and ledges) |
+| `DistanceReturnSeconds` | 0.5 | Then the time to ease back out |
 | `CameraCollision` | 1 | Stop at walls by sweeping the game camera's collision sphere along your line of sight (the game's own collision routine). Takes over from `GameCollision` when available |
 | `GameCollision` | 1 | Fallback: pull in when the game's own camera is pushed in by a wall (under 60% of its wanted distance) |
 | `CollisionMaxAngleDeg` | 30 | Fallback only: a pull-in counts only when the game camera is within this angle of your line of sight |

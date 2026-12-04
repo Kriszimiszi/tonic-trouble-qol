@@ -37,6 +37,9 @@ static struct {
     double follow_xy_s;     /* smoothing time of the pivot following Ed sideways/forwards (0 = locked) */
     double follow_z_s;      /* smoothing time of the pivot following Ed up/down (jumps, stairs) */
     double dist_return_s;   /* after a wall pulled the camera in, time to ease back out */
+    double dist_hold_s;     /* after a wall pulled the camera in, wait this long before easing back out */
+    double follow_max_lag;  /* the pivot never trails Ed by more than this (units; lifts, platforms) */
+    double glide_max_dps;   /* top speed of turns the mod doesn't take from the mouse (degrees/s) */
     int game_collision;     /* pull in when the game's own camera is held close by a wall */
     int cam_angle_vk;       /* the game's Camera Angle key (user's: Num4), to tell its jumps from the swing-back */
     double coll_max_angle_deg; /* game-camera wall check: only when it is this close to our line of sight */
@@ -76,7 +79,10 @@ static void load_config(void)
     cfg.base_pitch_deg = ini_double(SECTION, "DefaultPitchDeg", 26.0);
     cfg.follow_xy_s = ini_double(SECTION, "FollowSmoothing", 0.08);
     cfg.follow_z_s = ini_double(SECTION, "FollowSmoothingVertical", 0.20);
-    cfg.dist_return_s = ini_double(SECTION, "DistanceReturnSeconds", 0.30);
+    cfg.dist_return_s = ini_double(SECTION, "DistanceReturnSeconds", 0.50);
+    cfg.dist_hold_s = ini_double(SECTION, "DistanceHoldSeconds", 0.40);
+    cfg.follow_max_lag = ini_double(SECTION, "FollowMaxLag", 0.5);
+    cfg.glide_max_dps = ini_double(SECTION, "GlideMaxDegPerSec", 120.0);
     cfg.game_collision = ini_int(SECTION, "GameCollision", 1);
     cfg.cam_angle_vk = ini_int(SECTION, "CameraAngleKey", VK_NUMPAD4);
     cfg.sync_game_camera = ini_int(SECTION, "SyncGameCamera", 1);
@@ -843,6 +849,9 @@ static int camera_sweep(uintptr_t cam, uintptr_t cam_m, const double from[3], co
    floor and the walls (the sweep ignores surfaces it starts inside). Below 0.5 the last good value is used. */
 #define AIM_HEIGHT_DEFAULT 1.35
 static double g_aim_good = AIM_HEIGHT_DEFAULT;
+static double g_prev_T[3]; /* last frame's aim point on Ed (not kept across reloads) */
+static int g_prev_T_ok;
+static double g_dist_hold; /* seconds left before the camera may ease back out from a wall */
 static int g_aim_low_logged;
 static double direct_aim_height(uintptr_t set1)
 {
@@ -890,11 +899,32 @@ static void build_direct_view(uint8_t *view, uintptr_t set1, uintptr_t cam_m, ui
         S->piv[0] = smooth_damp(S->piv[0], T[0], &S->piv_vel[0], cfg.follow_xy_s, dt);
         S->piv[1] = smooth_damp(S->piv[1], T[1], &S->piv_vel[1], cfg.follow_xy_s, dt);
         S->piv[2] = smooth_damp(S->piv[2], T[2], &S->piv_vel[2], cfg.follow_z_s, dt);
+        /* On a lift or moving platform Ed moves steadily, so the spring trailed him by speed x smoothing time
+           (over a unit on lifts): the view sagged below him, the collision sweep started inside the lift and
+           the camera snapped in and out. The trail is capped; at the cap the pivot moves with Ed. */
+        if (cfg.follow_max_lag > 0.0) {
+            for (int i = 0; i < 3; i++) {
+                double lag = S->piv[i] - T[i];
+                if (fabs(lag) > cfg.follow_max_lag) {
+                    S->piv[i] = T[i] + (lag > 0 ? cfg.follow_max_lag : -cfg.follow_max_lag);
+                    if (g_prev_T_ok)
+                        S->piv_vel[i] = (T[i] - g_prev_T[i]) / dt; /* Ed's own speed: no overshoot at the stop */
+                }
+            }
+        }
         /* yaw: mouse steps were already added in on_mouse_frame; what is left (Camera Angle key,
-           swing back behind Ed) glides with a 0.15 s time constant */
+           swing back behind Ed, the game's own camera moves) glides with a 0.15 s time constant, at most
+           GlideMaxDegPerSec fast (the game's swings jumped up to 45 degrees at a time on lifts) */
         double r = wrap_pi(g_world - g_view_yaw);
-        g_view_yaw = wrap_pi(g_view_yaw + r * (1.0 - exp(-dt / 0.15)));
+        double stp = r * (1.0 - exp(-dt / 0.15));
+        double cap = cfg.glide_max_dps * DEG * dt;
+        if (cfg.glide_max_dps > 0.0 && fabs(stp) > cap)
+            stp = stp > 0 ? cap : -cap;
+        g_view_yaw = wrap_pi(g_view_yaw + stp);
     }
+    for (int i = 0; i < 3; i++)
+        g_prev_T[i] = T[i];
+    g_prev_T_ok = 1;
 
     /* distance: fixed; pulled in at once when the game's own camera is held close by a wall
        (well inside its own wanted distance at +0x30), eased back out afterwards */
@@ -968,10 +998,17 @@ static void build_direct_view(uint8_t *view, uintptr_t set1, uintptr_t cam_m, ui
     }
     if (want < 0.5)
         want = 0.5;
-    if (snap || want < S->dist_cur)
+    /* In at once (never through a wall), out slowly and only after DistanceHoldSeconds without a closer hit:
+       moving past bars, gaps and ledges (a lift shaft) pumped the camera in and out several times a second. */
+    if (snap || want <= S->dist_cur) {
+        if (!snap && want < S->dist_cur - 0.05)
+            g_dist_hold = cfg.dist_hold_s;
         S->dist_cur = want;
-    else
+    } else if (g_dist_hold > 0.0) {
+        g_dist_hold -= dt;
+    } else {
         S->dist_cur += (want - S->dist_cur) * (1.0 - exp(-dt / cfg.dist_return_s));
+    }
 
     double X[3], Y[3], Z[3], C[3];
     direct_pose(X, Y, Z, C, S->dist_cur);
@@ -1323,9 +1360,10 @@ static int camera_init(void *state)
          cfg.instant_turn, cfg.return_delay_s, cfg.tilt_sens_deg, cfg.invert_y, cfg.pitch_min_deg,
          cfg.pitch_max_deg);
     tlog("camera direct: DirectCamera %d, CameraDistance %.2f, DefaultPitch %.1f, FollowSmoothing %.3f/%.3fs, "
-         "DistanceReturn %.2fs, CameraCollision %d, GameCollision %d",
+         "DistanceReturn %.2fs (hold %.2fs), FollowMaxLag %.2f, GlideMaxDegPerSec %.0f, CameraCollision %d, GameCollision %d",
          cfg.direct_camera, cfg.cam_distance, cfg.base_pitch_deg, cfg.follow_xy_s, cfg.follow_z_s,
-         cfg.dist_return_s, cfg.camera_collision, cfg.game_collision);
+         cfg.dist_return_s, cfg.dist_hold_s, cfg.follow_max_lag, cfg.glide_max_dps, cfg.camera_collision,
+         cfg.game_collision);
     tlog("camera look: MouseLook %d, LookSensitivity %.3f, look pitch %.0f..%.0f deg, LookSetsCamera %d, LookKeys %d",
          cfg.mouse_look, cfg.look_sens_deg, cfg.look_pitch_min_deg, cfg.look_pitch_max_deg, cfg.look_sets_camera,
          cfg.look_keys);
