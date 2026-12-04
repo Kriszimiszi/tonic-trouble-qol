@@ -20,6 +20,9 @@ Supported: the English retail PC version (`TonicTrouble.exe` SHA256 `37631F2F…
 - The game's input engine reads the mouse button itself; the mod only lets its menu, its key names and its options file handle it.
 - **Saving:** `Current.cfg` keeps the key each mouse-bound action had before, so it stays valid without the mod. The mouse bindings are kept in `TTQoL-controls.ini` in the game folder, written whenever the game saves its controls.
 
+### Menu (`[Menu]`)
+- **Scroll arrows on the Load Save screen:** the save's name is shown as `( NAME )`, with yellow, wobbling arrows and the name standing still, so it's clear that Left and Right switch between saves. (The menu font has no `<`; its `(` and `)` look like arrows.) Only the text on screen changes; the saves and their names are untouched.
+
 ## Install
 Copy `build\winmm.dll`, `build\TTQoL.dll` and `TTQoL.ini` into the game folder (for example `C:\Ubisoft\Ed`), then start the game. No game files are changed.
 
@@ -81,6 +84,12 @@ Each module has its own section, with `Enabled=0` to switch it off.
 | Setting | Default | Meaning |
 |---|---|---|
 | `Enabled` | 1 | 0 switches the Controls module off (mouse-bound actions then fall back to their earlier keys) |
+
+### `[Menu]`
+| Setting | Default | Meaning |
+|---|---|---|
+| `Enabled` | 1 | 0 switches the Menu module off |
+| `SaveArrows` | 1 | 1 = the Load Save screen shows the save's name as `( NAME )` with yellow, wobbling arrows and a still name, a hint that Left / Right switch saves. Display only; a name too long for the box is shown as before |
 
 ## How it works
 - **Loader (`loader\`, built as `winmm.dll`).** A proxy: all 193 winmm functions jump straight to the real system `winmm.dll`, which is how the game loads the mod. A background thread waits until the copy-protected game has unpacked itself and checks byte signatures to confirm this exact exe. It then installs two hooks:

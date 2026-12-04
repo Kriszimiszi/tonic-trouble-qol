@@ -14,6 +14,7 @@ const core_host *g_host;
 static const qol_module *const g_modules[] = {
     &camera_module,
     &controls_module,
+    &menu_module,
 };
 #define MODULE_COUNT (sizeof g_modules / sizeof g_modules[0])
 static int g_running[MODULE_COUNT];

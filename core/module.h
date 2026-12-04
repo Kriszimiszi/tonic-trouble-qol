@@ -45,5 +45,6 @@ typedef struct qol_module {
 /* All modules, in call order. A module is skipped when its section has Enabled=0. */
 extern const qol_module camera_module;
 extern const qol_module controls_module;
+extern const qol_module menu_module;
 
 #endif
