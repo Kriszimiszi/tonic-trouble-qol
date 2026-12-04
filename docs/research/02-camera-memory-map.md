@@ -37,7 +37,7 @@ Sets 1 and 3 update during play; sets 0 and 2 stayed constant. All values are 32
 | `+0x14`, `+0x20` | −0.13 and −3.0 in normal mode, 0 in Look | Look-mode switches |
 | `+0x44`, `+0x48` | 0.15 / 0.45–0.60 | Speed settings |
 | `+0x70..+0x80` | 1→25, 1→10, 2→10, 5→10 when Look starts | Look-mode speeds |
-| `+0x90..+0xA0` (ints) | Mode/state flags that change with Look and Camera Angle. **`+0x98` is the camera state** (0 Normal, 2 Doom = Look mode, 3 Fixed Target = dialogue, 0x65 Computed Normal, ...; see `08-cutscene-research.md`) | `+0x98` decoded from the game's camera-info display; the rest not decoded |
+| `+0x90..+0xA0` (ints) | Mode/state flags that change with Look and Camera Angle. **`+0x98` is the camera state** (0 Normal, 2 Doom = Look mode, 3 Fixed Target = dialogue and some free play, 0x65 Computed Normal, ...; see `08-cutscene-research.md`) | `+0x98` decoded from the game's camera-info display; the rest not decoded |
 
 **Measured camera geometry** (standing still): about 6.0–6.7 units behind Ed horizontally, 4.3–4.6 up, pitch about 34–35°. In Look mode the camera moves to Ed's head (0.1 behind, 1.45 up).
 
@@ -151,5 +151,5 @@ Found from read-only recordings while the Look key was held with the turn and up
 2. Does Ed's movement follow the turned camera (camera-relative controls)?
 3. What exactly is the 34.6° offset (probably the camera's aim point versus Ed's origin)? Calibrate at runtime.
 4. The code that writes `+0x40` hasn't been located yet. A memory-write breakpoint during testing would find it.
-5. Scripted camera zones: which state flag (`+0x90..+0xA0`) marks them, so the mod can step aside? **Partly answered:** the camera state at `+0x98` (`08-cutscene-research.md`). Dialogue uses Fixed Target; cutscenes not yet seen.
+5. Scripted camera zones: which state flag (`+0x90..+0xA0`) marks them, so the mod can step aside? **Partly answered:** the camera state at `+0x98` (`08-cutscene-research.md`). Dialogue and some free play use Fixed Target. A cutscene was told apart by the camera's target, which was not Ed (`[0x8BD7B4]`).
 6. Lifts: why does the aim height (`+0x2C`) drop to 0 for a moment, and is the game's turning of its camera target on a lift a scripted camera zone or its normal swing back behind Ed?

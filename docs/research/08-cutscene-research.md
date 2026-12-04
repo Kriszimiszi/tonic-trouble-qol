@@ -17,7 +17,7 @@ Findings behind `PauseInCutscenes` in the camera module (`cine_check` in `module
 | 0 | Normal | Walking, running, idle |
 | 1 | Free | Not seen |
 | 2 | Doom | **Look mode (first person).** Comes with `+0x90` = `0x00200001` and `+0xA0` = `0x27` |
-| 3 | Fixed Target | **Dialogue.** See below |
+| 3 | Fixed Target | **Dialogue**, and also free play in one mission (see below) |
 | 5 | Apex Camera | Not seen |
 | 6 | Fixed Camera | Not seen |
 | 0x65 | Computed Normal | Comes and goes with Normal many times a second in ordinary play |
@@ -32,19 +32,38 @@ Findings behind `PauseInCutscenes` in the camera module (`cine_check` in `module
 - The camera's target (`[data+0x10]`, Ed) did not change, and neither did the data block's words at `+0xC4..+0xC8` (all 0).
 - After the dialogue the game's own camera was lower than usual: elevation 9–10° against the mod's 26°.
 
+## Fixed Target in free play (2026-12-04, second level session)
+- It began like a dialogue: the aim height dropped to 0, then `+0x90` became **`0x84000001`** (dialogue: `0x80000001`) and `+0x94` became `0x10`. About 2 s later the state became 3 (Fixed Target).
+- It was still in state 3 after more than 75 s. The game's camera stood still about 17 units from Ed sideways and 17 units above him, looking down; Ed did not move.
+- The mouse reads (the game's frame rate) dropped to about 21 per second at first, as in dialogue, and later went back to 60.
+- The target was still Ed, and the data block's words `+0xC4..+0xC8` stayed 0.
+- **It was not a cutscene: the player could walk Ed around** while the game's camera stayed parked at the same spot. Fixed Target therefore also occurs in free play. The mod's pause took the mouse camera away there, so Fixed Target now counts as gameplay.
+- Bit `0x04000000` of `+0x90` was set during this free play; it doesn't mark a cutscene either.
+
+## A cutscene (2026-12-04, same mission, confirmed by the player)
+- **The camera's target changed from Ed to another character** (`[data+0x10]`). The same object was in the dialogue global `[0x4ED634]` (see `07-dialogue-research.md`), so the camera looks at the one who speaks.
+- A dialogue box appeared about 1 s later, and the state became 3 (Fixed Target) about 2 s after the target changed. `+0x90` was `0x84000001` and `+0x94` was `0x10` throughout, the same as in the free play just before.
+- **So the state alone can't tell a cutscene from free play, but the target can.**
+
+## The player's superobject
+- **`[0x8BD7B4]` is Ed's superobject.** It is set once when a level loads (at `0x40E7E2`, from `0x423670` through `0x451840`), and 11 places in the code read it.
+- Found by searching the game's static data for the camera's usual target: two other globals held it too (`0x5221AC`, written once at start-up, and `0x8A4978`). `0x8BD7B4` is the one the code uses most.
+- Live: it held Ed while the camera's target was the other character.
+
 ## The other state words (not decoded)
 - `+0x90`: `0x00000001` in play, `0x80000001` in dialogue, `0x00200001` in Look.
 - `+0x94`: bit flags that change all the time in play (`0`, `0x10`, `0x401`, `0x1010`, `0x1401`), `0x0A07` in dialogue.
 - `+0x9C`: always 1. `+0xA0`: `0xFF`, or `0x27` in Look.
 
 ## What the mod does
-- It treats 0, 2, 0x65, 0x68 and 0x69 as gameplay. Any other state (1, 3, 5, 6 or an unknown value) pauses the mouse camera: no writes to the game's camera, the game's own view is drawn, and mouse movement is ignored.
+- **It pauses when the camera's target is not Ed (`[0x8BD7B4]`)**, the signal seen in the cutscene.
+- It treats states 0, 2, 3, 0x65, 0x68 and 0x69 as gameplay. Any other state (1, 5, 6 or an unknown value) also pauses the mouse camera: no writes to the game's camera, the game's own view is drawn, and mouse movement is ignored.
 - It resumes 0.3 s after the state is back to a gameplay one. The next mouse move then takes over from where the game's camera is, so the view does not jump.
-- So in dialogue the game's own shot is shown and the mouse does not turn the camera.
+- Dialogue (Fixed Target) therefore keeps the mouse camera, as before this feature.
 - The `camera watch` log lines record every change of the state words, the camera's target and the data block's flag words, at most 30 lines per 5 s.
 
 ## Open questions
-1. **Cutscenes:** which state do they use? Probably Fixed Camera (6), Fixed Target (3) or Free (1), but none has been logged yet. The `camera watch` lines will show it the first time one plays.
-2. Does the camera's target (`[data+0x10]`) change from Ed in cutscenes? If it does, the direct camera would otherwise orbit the new target.
+1. **Cutscenes:** do all of them turn the camera to another character? One seen did. Others may keep Ed as the target and use another state (Fixed Camera, Free), which the state rule still catches. The `camera watch` lines will show it the first time one plays.
+2. Do some dialogues keep the target on Ed? Two earlier dialogues did. The mouse camera stays on in those.
 3. What do the bits of `+0x90` and `+0x94` mean? `0x80000001` / `0x0A07` may mark any scripted shot, not only dialogue.
 4. Do some places in levels use Fixed Camera or Apex Camera during normal play? The mouse camera would pause there too.

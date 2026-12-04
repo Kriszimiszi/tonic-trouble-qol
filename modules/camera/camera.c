@@ -520,10 +520,13 @@ static void look_end(void)
 /* The camera's state, an int at +0x98 of a settings set (set +0x04 of the camera data block is the current one;
    the game's camera-info display reads it through 0x426EF0 and names it; scripts set it through 0x426F00).
    0 Normal, 1 Free, 2 Doom, 3 Fixed Target, 5 Apex Camera, 6 Fixed Camera, 0x65 Computed Normal,
-   0x68 Failure Visibility, 0x69 Failure Vis (No cut). Seen in play: Doom = Look mode, Fixed Target = dialogue,
+   0x68 Failure Visibility, 0x69 Failure Vis (No cut). Seen in play: Doom = Look mode, Fixed Target = dialogue and free play,
    Computed Normal flickers with Normal. Not yet seen in a cutscene: the log lines below ("camera watch") record
    what changes when one plays, so the rule can be tuned. See docs/research/08-cutscene-research.md. */
 #define SET_CAM_STATE 0x98u
+/* The player's superobject (Ed), set when a level loads (0x40E7E2). In cutscenes the camera's target
+   ([data+0x10]) is another character: seen pointing at the one who speaks, as in the dialogue global 0x4ED634. */
+#define ADDR_PLAYER 0x8BD7B4u
 static const char *cam_state_name(int32_t m)
 {
     switch (m) {
@@ -540,8 +543,10 @@ static const char *cam_state_name(int32_t m)
     }
 }
 
-/* the states in which the player steers the camera (gameplay); any other is the game's own scripted shot */
-static int cam_state_is_play(int32_t m) { return m == 0 || m == 2 || m == 0x65 || m == 0x68 || m == 0x69; }
+/* the states in which the player steers the camera (gameplay); any other is the game's own scripted shot.
+   Fixed Target (3) counts as gameplay: it is used for dialogue, but also for minutes of free play in one mission
+   (the game's camera parked high up while Ed walks about), so it can't mark a cutscene. */
+static int cam_state_is_play(int32_t m) { return m == 0 || m == 2 || m == 3 || m == 0x65 || m == 0x68 || m == 0x69; }
 
 /* Research aid, always on and cheap: logs when the camera's state words, its target object or the camera
    data block's flag words change (at most 30 lines per 5 s), so the first real cutscene shows its signature. */
@@ -554,6 +559,7 @@ static void cine_watch(uintptr_t set1, uintptr_t data, uintptr_t target)
     if (!mem_ok(set1 + 0x90, 0x14, READ_FLAGS) || !mem_ok(data + 0xC4, 8, READ_FLAGS))
         return;
     uint32_t v[8];
+    int pok = 1;
     v[0] = *(volatile uint32_t *)(set1 + 0x90);
     v[1] = *(volatile uint32_t *)(set1 + 0x94);
     v[2] = *(volatile uint32_t *)(set1 + SET_CAM_STATE);
@@ -570,16 +576,17 @@ static void cine_watch(uintptr_t set1, uintptr_t data, uintptr_t target)
     if (g_cw_have && memcmp(v, g_cw_last, sizeof v) != 0 && g_cw_lines < 30) {
         g_cw_lines++;
         tlog("camera watch: state %ld (%s), set+0x90 %08lX, +0x94 %08lX, +0x9C %08lX, +0xA0 %08lX, target %08lX%s, "
-             "data+0xC4 %08lX, +0xC8 %04lX",
+             "data+0xC4 %08lX, +0xC8 %04lX, Ed %08lX",
              (long)(int32_t)v[2], cam_state_name((int32_t)v[2]), (unsigned long)v[0], (unsigned long)v[1],
              (unsigned long)v[3], (unsigned long)v[4], (unsigned long)v[5], v[5] != g_cw_last[5] ? " (changed)" : "",
-             (unsigned long)v[6], (unsigned long)v[7]);
+             (unsigned long)v[6], (unsigned long)v[7], (unsigned long)rd32(ADDR_PLAYER, &pok));
     }
     memcpy(g_cw_last, v, sizeof v);
     g_cw_have = 1;
 }
 
-/* 1 while the mouse camera stands aside for a cutscene or scripted camera (PauseInCutscenes): nothing is
+/* 1 while the mouse camera stands aside for a cutscene or scripted camera (PauseInCutscenes): when the camera's
+   state is one never seen in play, or its target is not Ed. Then nothing is
    written to the game's camera, the drawn view is the game's own, and the mouse is ignored. It resumes 0.3 s
    after the camera is back in a gameplay state; the next mouse move then takes over from where the game's
    camera is, so there is no jump. */
@@ -587,10 +594,13 @@ static int cine_check(uintptr_t set1, uintptr_t data, uintptr_t target)
 {
     cine_watch(set1, data, target);
     int32_t m = 0;
-    int scripted = 0;
+    int scripted = 0, ok = 1;
+    uintptr_t player = rd32(ADDR_PLAYER, &ok);
     if (cfg.cine_pause && mem_ok(set1 + SET_CAM_STATE, 4, READ_FLAGS)) {
         m = *(volatile int32_t *)(set1 + SET_CAM_STATE);
         scripted = !cam_state_is_play(m);
+        if (ok && player && target && target != player)
+            scripted = 2; /* the camera looks at someone other than Ed */
     }
     DWORD now = GetTickCount();
     if (scripted) {
@@ -603,8 +613,8 @@ static int cine_check(uintptr_t set1, uintptr_t data, uintptr_t target)
             S->have_piv = 0;
             S->in_look = 0;
             look_keys_on();
-            tlog("camera state %ld (%s): cutscene or scripted camera, mouse camera paused", (long)m,
-                 cam_state_name(m));
+            tlog("camera state %ld (%s)%s: cutscene or scripted camera, mouse camera paused", (long)m,
+                 cam_state_name(m), scripted == 2 ? ", target is not Ed" : "");
         }
         return 1;
     }
