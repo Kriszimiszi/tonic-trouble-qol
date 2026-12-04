@@ -12,10 +12,11 @@
  * keeps its distance from its own edge. Sizes do not change. At 4:3 nothing moves.
  *
  * The HUD elements and the game's text (dialogue boxes, captions) are all drawn the same way, glyph by glyph,
- * and not in reading order (all of one letter, then the next). So objects are grouped into rows: the same depth
- * and the same height on screen. An object moves only if it is outside the middle (CenterZone) and its row had
- * nothing in the middle in the previous frame. A line of text always has letters in the middle, so it stays
- * whole; HUD elements sit in the corners. A row seen for the first time stays put for that one frame.
+ * and not in reading order (all of one letter, then the next). So objects are grouped into rows (the same
+ * depth and height on screen), and a row into clusters: neighbours closer than CLUSTER_GAP. An object moves only
+ * if its cluster, as drawn in the previous frame, lies wholly outside the middle (CenterZone). A line of text is
+ * one cluster through the middle, so it stays whole; a HUD element is a cluster in a corner, even when the Esc
+ * menu's text shares its row. Something seen for the first time stays put for that one frame.
  *
  * Runs inside TTQoL.dll (core/core.c). Settings: [HUD] in TTQoL.ini. Contains no game code.
  * Research: docs/research/06-hud-research.md.
@@ -33,10 +34,17 @@ static const uint8_t SIG_SEND_OBJECT[] = {0x8B, 0x44, 0x24, 0x08, 0x83, 0xEC, 0x
 #define ADDR_DEVICE_ID   0x8BE064u /* word: the game's display device */
 #define ADDR_HUD_VP_ID   0x8BE0CCu /* word: the HUD viewport */
 /* What the engine runs each frame: the menu screens (title, options...) draw their 3D letters through the same
-   viewport, so the HUD is only moved while the game itself runs and no in-game menu is up. */
+   viewport, so the HUD is only moved while the game itself runs. The in-game (Esc) menu is drawn over the game
+   with the HUD still showing, and has a cursor that slides between its items: while it is up, objects that were
+   moved in play before, at the same spot, are moved (the HUD; the list survives a hot reload). The menu's arrow is
+   a free cursor the game keeps inside the 4:3 area; it gets a smooth version of the HUD's move: none up to
+   MENU_RAMP_IN (past the menu's own text), growing to the full move at MENU_RAMP_OUT (where the HUD's side items
+   start), so over a HUD item it sits where that item is drawn, and the game's own aim still matches. */
 #define ADDR_FRAME_FN    0x4D9214u /* -> frame function */
 #define FRAME_GAMEPLAY   0x4289E0u /* gameplay (0x412C70 = menu screens) */
-#define ADDR_GAME_STATE  0x8BDA80u /* byte: 0x12 / 0x13 = an in-game menu is drawn over the game */
+#define ADDR_GAME_STATE  0x8BDA80u /* byte: 0x12 / 0x13 = the in-game menu is drawn over the game (0x0A = play) */
+#define MENU_RAMP_IN     0.55      /* 4:3 screen x: the menu's text ends at 0.5 */
+#define MENU_RAMP_OUT    0.70      /* 4:3 screen x: the HUD's side items start at 0.71 */
 #define VP_CONTEXT       0x50u     /* viewport attributes -> context; context +0x2264 -> camera */
 #define CTX_CAMERA       0x2264u
 #define CAM_MATRIX       0x0Cu     /* camera: 0x58-byte world-to-camera matrix */
@@ -56,22 +64,97 @@ static struct {
 
 /* rows of HUD objects (same depth, same screen height); a pause of FRAME_GAP_MS between objects = new frame */
 #define MAX_ROWS     96
+#define MAX_OBJS     1024
+#define MAX_ROW_OBJS 128
 #define FRAME_GAP_MS 4.0
 #define ROW_DY       0.05 /* screen units (-1..1) */
+#define CLUSTER_GAP  0.2  /* 4:3 screen units: letters of a line are about 0.05 apart, HUD and menu text 0.28+ */
 typedef struct {
     double z, y;
-    int middle; /* something in it lies in the middle */
 } row_t;
+typedef struct {
+    int row;
+    double x;
+} obj_t;
 static row_t g_rows[2][MAX_ROWS];
-static int g_nrows[2], g_cur; /* g_rows[g_cur] = this frame, the other = the frame before */
+static obj_t g_objs[2][MAX_OBJS];
+static int g_nrows[2], g_nobjs[2], g_cur; /* [g_cur] = this frame, the other = the frame before */
 static LARGE_INTEGER g_last_draw, g_qpf;
 
-static row_t *find_row(int frame, double z, double y)
+static int find_row(int frame, double z, double y)
 {
     for (int i = 0; i < g_nrows[frame]; i++)
         if (fabs(g_rows[frame][i].z - z) < 0.01 && fabs(g_rows[frame][i].y - y) < ROW_DY)
-            return &g_rows[frame][i];
-    return NULL;
+            return i;
+    return -1;
+}
+
+static int cmp_double(const void *a, const void *b)
+{
+    double d = *(const double *)a - *(const double *)b;
+    return (d > 0) - (d < 0);
+}
+
+/* Does the cluster around x in row `row` of frame `frame` reach into the middle? -1 = x not seen there. */
+static int cluster_in_middle(int frame, int row, double x)
+{
+    double xs[MAX_ROW_OBJS];
+    int n = 0;
+    for (int i = 0; i < g_nobjs[frame] && n < MAX_ROW_OBJS; i++)
+        if (g_objs[frame][i].row == row)
+            xs[n++] = g_objs[frame][i].x;
+    qsort(xs, (size_t)n, sizeof xs[0], cmp_double);
+    int k = -1;
+    for (int i = 0; i < n; i++)
+        if (fabs(xs[i] - x) < 0.01) {
+            k = i;
+            break;
+        }
+    if (k < 0)
+        return -1;
+    int lo = k, hi = k;
+    while (lo > 0 && xs[lo] - xs[lo - 1] < CLUSTER_GAP)
+        lo--;
+    while (hi < n - 1 && xs[hi + 1] - xs[hi] < CLUSTER_GAP)
+        hi++;
+    return xs[lo] <= cfg.center_zone && xs[hi] >= -cfg.center_zone;
+}
+
+/* objects moved in play (no in-game menu), remembered so they keep moving while the Esc menu is up. Kept in the
+   module's slice of the loader's state block, so a hot reload doesn't forget them. */
+#define MAX_KNOWN   64
+#define STATE_MAGIC 0x48554431u /* change when the meaning of a field changes */
+typedef struct {
+    uint32_t obj;
+    float x, y, z;
+} known_t;
+struct hud_state {
+    uint32_t magic, size;
+    int32_t nknown, next;
+    known_t known[MAX_KNOWN];
+};
+static struct hud_state g_fallback, *S = &g_fallback;
+#define g_known      (S->known)
+#define g_nknown     (S->nknown)
+#define g_known_next (S->next)
+
+static int is_known(uint32_t obj, double x, double y, double z)
+{
+    for (int i = 0; i < g_nknown; i++)
+        if (g_known[i].obj == obj && fabs(g_known[i].x - x) < 0.005 && fabs(g_known[i].y - y) < 0.005 &&
+            fabs(g_known[i].z - z) < 0.01)
+            return 1;
+    return 0;
+}
+
+static void remember(uint32_t obj, double x, double y, double z)
+{
+    if (is_known(obj, x, y, z))
+        return;
+    g_known[g_known_next] = (known_t){obj, (float)x, (float)y, (float)z};
+    g_known_next = (g_known_next + 1) % MAX_KNOWN;
+    if (g_nknown < MAX_KNOWN)
+        g_nknown++;
 }
 
 static unsigned g_frames; /* HUD frames since loading */
@@ -97,9 +180,6 @@ static int hud_hook(uint32_t addr, uint32_t *args, game_fn_t orig, uint32_t *ret
         return 0;
     int ok = 1;
     if (rd32(ADDR_FRAME_FN, &ok) != FRAME_GAMEPLAY || !ok)
-        return 0;
-    uint8_t state = *(volatile uint8_t *)ADDR_GAME_STATE;
-    if (state == 0x12 || state == 0x13)
         return 0;
     uintptr_t ctx = rd32((uintptr_t)args[0] + VP_CONTEXT, &ok);
     uintptr_t cam = rd32(ctx + CTX_CAMERA, &ok);
@@ -138,37 +218,61 @@ static int hud_hook(uint32_t addr, uint32_t *args, game_fn_t orig, uint32_t *ret
         QueryPerformanceFrequency(&g_qpf);
     if ((double)(now.QuadPart - g_last_draw.QuadPart) * 1000.0 / (double)g_qpf.QuadPart > FRAME_GAP_MS) {
         g_cur ^= 1;
-        g_nrows[g_cur] = 0;
+        g_nrows[g_cur] = g_nobjs[g_cur] = 0;
         g_frames++;
     }
     g_last_draw = now;
-    int middle = fabs(ndc43) <= cfg.center_zone;
-    row_t *row = find_row(g_cur, p[2], ndcy);
-    if (!row && g_nrows[g_cur] < MAX_ROWS) {
-        row = &g_rows[g_cur][g_nrows[g_cur]++];
-        row->z = p[2];
-        row->y = ndcy;
-        row->middle = 0;
+    int row = find_row(g_cur, p[2], ndcy);
+    if (row < 0 && g_nrows[g_cur] < MAX_ROWS) {
+        row = g_nrows[g_cur]++;
+        g_rows[g_cur][row].z = p[2];
+        g_rows[g_cur][row].y = ndcy;
     }
-    if (row && middle)
-        row->middle = 1;
-    const row_t *prev = find_row(g_cur ^ 1, p[2], ndcy);
-    int side = (middle || !prev || prev->middle || (row && row->middle)) ? 0 : ndc43 < 0 ? -1 : 1;
+    if (row >= 0 && g_nobjs[g_cur] < MAX_OBJS) {
+        g_objs[g_cur][g_nobjs[g_cur]].row = row;
+        g_objs[g_cur][g_nobjs[g_cur]++].x = ndc43;
+    }
+    int prow = find_row(g_cur ^ 1, p[2], ndcy);
+    int in_middle = prow < 0 ? -1 : cluster_in_middle(g_cur ^ 1, prow, ndc43);
+    int side = in_middle != 0 ? 0 : ndc43 < 0 ? -1 : 1;
+    uint8_t state = *(volatile uint8_t *)ADDR_GAME_STATE;
+    int in_menu = state == 0x12 || state == 0x13;
+    int known = in_menu && is_known(args[1], ndc43, ndcy, p[2]);
+    if (in_menu) {
+        side = ndc43 < 0 ? -1 : 1; /* the HUD as in play; anything else by the ramp below */
+    } else if (side) {
+        remember(args[1], ndc43, ndcy, p[2]);
+    }
 
+    double ramp = 1.0;
+    if (in_menu && !known) {
+        ramp = (fabs(ndc43) - MENU_RAMP_IN) / (MENU_RAMP_OUT - MENU_RAMP_IN);
+        ramp = ramp < 0 ? 0 : ramp > 1 ? 1 : ramp;
+    }
     double dx = 0;
-    if (side) {
+    if (side && ramp > 0) {
         /* the full move keeps the 4:3 distance from the edge; the inset (2 * width fraction in screen units)
            brings it back in, but never further in than the game's own 4:3 place */
         double move = p[2] * (tan_now - tan_43) - 2.0 * cfg.inset * p[2] * tan_now;
         if (move > 0)
-            dx = side * move;
+            dx = side * move * ramp;
     }
 
     if (cfg.log && g_frames == 60 && g_logged < 150) { /* one whole frame, a moment after loading */
         g_logged++;
-        tlog("hud: obj %08X cam (%.3f %.3f %.3f) 4:3 x %.3f y %.3f, row seen %d, middle %d -> shift %.3f",
-             args[1], p[0], p[1], p[2], ndc43, ndcy, prev != NULL, prev ? prev->middle : -1, dx);
+        tlog("hud: obj %08X cam (%.3f %.3f %.3f) 4:3 x %.3f y %.3f, cluster in middle %d -> shift %.3f",
+             args[1], p[0], p[1], p[2], ndc43, ndcy, in_middle, dx);
         QueryPerformanceCounter(&g_last_draw); /* writing the log is slow: don't count it as a frame gap */
+    }
+    /* LogObjects=2: while the Esc menu is up, log the menu's own objects out at the sides (its cursor) */
+    static DWORD s_last_menu_log;
+    if (cfg.log == 2 && in_menu && !known && fabs(ndc43) > 0.5 && g_logged < 400 &&
+        GetTickCount() - s_last_menu_log > 50u) {
+        s_last_menu_log = GetTickCount();
+        g_logged++;
+        tlog("hud: menu obj %08X 4:3 x %.3f y %.3f z %.2f, cluster in middle %d -> shift %.3f", args[1], ndc43, ndcy,
+             p[2], in_middle, dx);
+        QueryPerformanceCounter(&g_last_draw);
     }
     if (dx == 0)
         return 0;
@@ -190,7 +294,13 @@ static int hud_hook(uint32_t addr, uint32_t *args, game_fn_t orig, uint32_t *ret
 
 static int hud_init(void *state)
 {
-    (void)state;
+    S = state ? (struct hud_state *)state : &g_fallback;
+    if (S->magic != STATE_MAGIC || S->size != sizeof *S || S->nknown < 0 || S->nknown > MAX_KNOWN ||
+        S->next < 0 || S->next >= MAX_KNOWN) {
+        memset(S, 0, sizeof *S);
+        S->magic = STATE_MAGIC;
+        S->size = sizeof *S;
+    }
     cfg.center_zone = ini_double(SECTION, "CenterZone", 0.35);
     cfg.inset = ini_double(SECTION, "EdgeInset", 2.0) / 100.0;
     if (cfg.inset < 0)
@@ -198,7 +308,7 @@ static int hud_init(void *state)
     cfg.log = ini_int(SECTION, "LogObjects", 0);
     g_logged = 0;
     g_frames = 0;
-    g_nrows[0] = g_nrows[1] = 0;
+    g_nrows[0] = g_nrows[1] = g_nobjs[0] = g_nobjs[1] = 0;
     if (!game_hook(ADDR_SEND_OBJECT, SIG_SEND_OBJECT, sizeof SIG_SEND_OBJECT, 7)) {
         tlog("hud: the game's object drawing code is not as expected; HUD left as it is");
         return 0;
@@ -208,5 +318,5 @@ static int hud_init(void *state)
 }
 
 const qol_module hud_module = {
-    "HUD", 0, hud_init, NULL, NULL, NULL, hud_hook,
+    "HUD", sizeof(struct hud_state), hud_init, NULL, NULL, NULL, hud_hook,
 };
