@@ -1,0 +1,108 @@
+# Tonic Trouble QoL
+
+Quality-of-life mod for the 1999 PC game **Tonic Trouble**, built from modules. The first module is a modern mouse camera; more (movement, GUI) are planned.
+
+Supported: the English retail PC version (`TonicTrouble.exe` SHA256 `37631F2F…`, image base `0x400000`) running with [Tonic Trouble Fix](https://github.com/RibShark/TonicTroubleFix) 1.0.0. The mod contains only original code and no game files; you need your own copy of the game.
+
+## Modules
+
+### Camera (`[Camera]`)
+- **Mouse look:** moving the mouse turns the camera around Ed and tilts it up and down, at once and without smoothing.
+- **Direct camera:** the mod builds the view itself, like a modern third-person game. The camera follows Ed through a light spring, at a fixed distance.
+- **Stops at walls:** each frame the game's own camera collision sphere is swept, with the game's own collision routine, from the point the camera looks at out to where the camera should be. The camera stops where it first touches something, floors included, so you can look up from low down.
+- **Controls follow the view:** the view's direction is copied into the game's camera, so Ed runs where you look, even right after a big turn.
+- **Game keys still work:** the game's swing back behind Ed waits until you leave the mouse alone (`ReturnDelaySeconds`). Your Camera Angle and Look keys keep working; while Look is held, the module leaves the camera alone.
+- **F8** switches the mouse camera on or off while you play.
+
+## Install
+Copy `build\winmm.dll`, `build\TTQoL.dll` and `TTQoL.ini` into the game folder (for example `C:\Ubisoft\Ed`), then start the game. No game files are changed.
+
+## Remove
+Delete `winmm.dll` and `TTQoL.dll` (and optionally `TTQoL.ini` and `TTQoL.log`) from the game folder.
+
+## Changing things while the game runs (hot reload)
+`winmm.dll` is a small loader that stays loaded. Everything else is in `TTQoL.dll`. When `TTQoL.dll` or `TTQoL.ini` in the game folder changes, the loader loads a fresh copy (`TTQoL.liveN.dll`, cleaned up automatically) within about a second, between two frames, and every module's state carries over. So:
+- **Settings:** edit `TTQoL.ini` in the game folder and save.
+- **Code changes:** `.\build.ps1 -Toolchain <llvm-mingw> -Deploy` builds and copies the core in.
+- **Loader changes** (`loader\`, `include\`) need a game restart.
+- `TTQoL.log` records each reload (`core loaded (files changed)`). A broken or mismatched core is refused, and the previous one keeps running.
+
+## Settings (`TTQoL.ini`)
+Each module has its own section, with `Enabled=0` to switch it off.
+
+### `[General]`
+| Setting | Default | Meaning |
+|---|---|---|
+| `Enabled` | 1 | 0 turns the whole mod off (read at game start) |
+| `Log` | 1 | Writes `TTQoL.log` in the game folder |
+
+### `[Camera]`
+| Setting | Default | Meaning |
+|---|---|---|
+| `Enabled` | 1 | 0 switches the camera module off |
+| `Sensitivity` | 0.15 | Degrees of camera turn per mouse count |
+| `InvertX` | 0 | 1 flips the left/right direction |
+| `ToggleKey` | 119 (F8) | Windows virtual-key code for on/off |
+| `TiltSensitivity` | 0.15 | Degrees of tilt per mouse count (up/down). 0 turns tilt off |
+| `InvertY` | 0 | 1 flips the up/down direction |
+| `PitchMinDeg` / `PitchMaxDeg` | -40 / 70 | Tilt limits: camera angle above its aim point. The game's own is about 26. Below 0 the camera goes under the aim point so you look up; the floor pulls it in close |
+| `DirectCamera` | 1 | 1 = the mod draws the camera itself (turn and tilt applied directly, spring follow, fixed distance). 0 = the older mode (the game's camera, turned and tilted) |
+| `CameraDistance` | 7 | Distance from the aim point (the game's own at rest is about 6.7) |
+| `DefaultPitchDeg` | 26 | Height angle with no tilt |
+| `FollowSmoothing` / `FollowSmoothingVertical` | 0.08 / 0.2 | Spring smoothing time of the follow, in seconds (0 = locked to Ed) |
+| `DistanceReturnSeconds` | 0.3 | After a wall pulled the camera in, time to ease back out |
+| `CameraCollision` | 1 | Stop at walls by sweeping the game camera's collision sphere along your line of sight (the game's own collision routine). Takes over from `GameCollision` when available |
+| `GameCollision` | 1 | Fallback: pull in when the game's own camera is pushed in by a wall (under 60% of its wanted distance) |
+| `CollisionMaxAngleDeg` | 30 | Fallback only: a pull-in counts only when the game camera is within this angle of your line of sight |
+| `ApproachSpeed` | 1.5 | Fallback only: while Ed runs towards the camera faster than this (units/s), the game camera's distance is ignored (the game swings its camera round through him then). 0 = always use it |
+| `SyncGameCamera` | 1 | Copy the view's direction into the game's camera every frame, so Ed runs where the view faces |
+| `SyncLocalMatrix` | 1 | Also copy it into the camera's own (local) matrix. Without this, the movement keys point the wrong way for up to a second after big turns |
+| `SyncCameraPosition` | 0 | 1 = also copy the camera's position into the game camera. 0 = direction only; the game places its camera itself |
+| `ReturnDelaySeconds` | 4 | How long after your last mouse movement the game may start swinging the camera back behind Ed. 0 = the game's own timing. The Camera Angle key is not delayed |
+| `CameraAngleKey` | 100 (Num4) | Your Camera Angle key, so its swings are followed at once |
+| `InstantTurn` | 1 | Older mode only: the drawn view turns with the mouse at once, while the game camera glides after it |
+| `LeadSeconds` | 0.25 | Older mode only: how far ahead the camera aims while you turn, to cancel the game's ~0.3 s camera smoothing |
+| `BehindAngleDeg` | 98.6 | Calibration: where "behind Ed" is relative to his facing |
+| `BlockGameMouse` | 0 | 1 hides mouse movement from the game itself |
+| `TraceCameraWrites` | 0 | Research aid: 1 = for 3 s after loading, log which game code writes the camera's position (CPU debug registers; watches only) |
+
+## How it works
+- **Loader (`loader\`, built as `winmm.dll`).** A proxy: all 193 winmm functions jump straight to the real system `winmm.dll`, which is how the game loads the mod. A background thread waits until the copy-protected game has unpacked itself and checks byte signatures to confirm this exact exe. It then installs two hooks:
+  - `GetDeviceState` on the game's DirectInput mouse, through the device's vtable, so no game code is patched;
+  - the game's 23-byte view-matrix copy routine at `0x442130`, replaced through a 5-byte jump by one that does the same copy and then lets the modules adjust the gameplay view. The jump is only installed if the routine's bytes are exactly as expected.
+
+  It also owns hot reload, the log, and a state block that survives reloads.
+- **Core (`core\`, built as `TTQoL.dll`).** Runs the modules: it reads each module's `Enabled`, gives each one its slice of the state block, and passes every hook event on to every running module.
+- **Modules (`modules\<name>\`).** Each implements the small interface in `core\module.h`: `init`, `shutdown`, `mouse` (once per frame, on the game thread) and `view`, plus its ini section.
+
+## Project layout
+| Path | What |
+|---|---|
+| `loader\` | The `winmm.dll` loader and proxy (`winmm_stubs.S`, `winmm.def` and `winmm_names.h` are generated by `tools\gen_winmm_proxy.py` from `tools\winmm_exports.tsv`) |
+| `include\` | Shared by loader and core: `core_api.h` (the interface between them) and `common.h` (safe memory access, game addresses) |
+| `core\` | `core.c` (module runner, ini helpers) and `module.h` (the module interface) |
+| `modules\camera\` | The camera module |
+| `tests\` | `core_test.c` loads the core twice, as a hot reload does, and checks that module state carries over and that a mismatched interface is refused. `proxy_test.c` checks that the proxy passes winmm calls through |
+| `docs\research\` | What is known about the game's camera: the research brief and the memory map |
+| `TTQoL.ini` | Settings template |
+
+## Build
+Needs [LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw) (any recent release; the 32-bit `i686-w64-mingw32-clang` is used).
+```powershell
+.\build.ps1 -Toolchain <path to llvm-mingw> -Test
+```
+This builds `build\winmm.dll` and `build\TTQoL.dll`, and with `-Test` runs both tests. `-Deploy` also copies `TTQoL.dll` into the game folder (`-GameDir`, default `C:\Ubisoft\Ed`).
+
+## Adding a module
+1. Create `modules\<name>\<name>.c` with a `const qol_module <name>_module = { "<Name>", sizeof(state), init, shutdown, mouse, view };` (see `modules\camera\camera.c`).
+2. Declare it in `core\module.h` and add it to `g_modules` in `core\core.c`.
+3. Add a `[<Name>]` section to `TTQoL.ini` and to this README.
+
+If a module needs a game event the loader doesn't hook yet, add the hook to the loader and a new entry to `include\core_api.h`, and bump `CORE_API_VERSION`.
+
+## License
+Copyright (C) 2026 the Tonic Trouble QoL mod contributors.
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the full text.
+
+The mod contains only original code. It includes no files or code from Tonic Trouble; you need your own copy of the game. Tonic Trouble is a trademark of its respective owner; this project is not affiliated with or endorsed by Ubisoft.

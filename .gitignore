@@ -1,0 +1,44 @@
+# Build output: compiled DLLs, test programs, backups, local log and ini copies.
+# Ship binaries through GitHub Releases instead.
+build/
+*.dll
+*.exe
+*.obj
+*.o
+*.prev*
+
+# Logs and test recordings from live sessions
+*.log
+*.pickle
+*.blocks
+*.jsonl
+*.csv
+*.bin
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+re-venv/
+
+# Never commit anything taken from the game: its files, or copies of its code from memory
+GAMEDATA/
+image_*.bin
+modules.json
+
+# Private, local only: working notes (personal paths, machine details) and the tools that save a copy
+# of the game's decrypted code to disk
+private/
+HANDOVER-*.md
+
+# Claude Code: personal settings stay local (shared settings in .claude/settings.json are fine)
+.claude/settings.local.json
+CLAUDE.local.md
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+Desktop.ini

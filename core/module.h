@@ -1,0 +1,32 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* The interface every feature module implements, and the helpers the core gives all modules.
+   To add a module: write modules/<name>/<name>.c defining a `const qol_module <name>_module`,
+   declare it below and add it to g_modules in core/core.c. build.ps1 compiles every .c file under modules\. */
+#ifndef TTQOL_MODULE_H
+#define TTQOL_MODULE_H
+
+#include "common.h"
+#include "core_api.h"
+
+/* ---- helpers from core/core.c ---- */
+extern const core_host *g_host;
+#define tlog(...) g_host->log(__VA_ARGS__)
+int ini_int(const char *section, const char *key, int def);        /* from TTQoL.ini */
+double ini_double(const char *section, const char *key, double def);
+
+/* ---- a module ---- */
+typedef struct qol_module {
+    const char *name;     /* its TTQoL.ini section and log name, e.g. "Camera" */
+    uint32_t state_bytes; /* size of its slice of the loader's state block (survives hot reload) */
+    /* (Re)start after a load or reload: read settings, check the state slice (zeroed at game start;
+       keep a magic + size in it to notice a layout change). 1 = running. */
+    int (*init)(void *state);
+    void (*shutdown)(void);                      /* before this copy of the core is unloaded */
+    void (*mouse)(long *mouse_state, int valid); /* once per game mouse read (game thread); may be NULL */
+    void (*view)(uint8_t *view);                 /* gameplay view block, just copied by the game; may be NULL */
+} qol_module;
+
+/* All modules, in call order. A module is skipped when its section has Enabled=0. */
+extern const qol_module camera_module;
+
+#endif

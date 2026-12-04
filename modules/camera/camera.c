@@ -1,0 +1,1043 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * Camera module of the Tonic Trouble QoL mod: mouse turn and tilt, and the direct camera (the mod builds
+ * the gameplay view itself: spring-follow on Ed, fixed distance, stops at walls through the game's own
+ * collision sweep), while keeping the game's camera pointed the same way so Ed's controls follow the view.
+ *
+ * Runs inside TTQoL.dll (core/core.c). Settings: [Camera] in TTQoL.ini. Everything that must survive a
+ * hot reload lives in struct camera_state, this module's slice of the loader's state block.
+ * Contains no game code. See docs/research/02-camera-memory-map.md.
+ */
+#include "module.h"
+
+#define SECTION "Camera" /* TTQoL.ini section */
+
+/* ------------------------------------------------------------------ */
+/* configuration (re-read on every reload)                              */
+/* ------------------------------------------------------------------ */
+
+static struct {
+    double sens_deg;      /* camera turn in degrees per mouse count */
+    int invert_x;         /* flip left/right */
+    int toggle_vk;        /* virtual-key code that switches the mouse camera on/off */
+    double behind_deg;    /* world angle of "behind Ed" relative to his facing (measured: 98.6) */
+    double lead_s;        /* how far ahead to aim while turning, in seconds of turn rate */
+    int block_game_mouse; /* hide mouse movement from the game */
+    double tilt_sens_deg; /* camera tilt in degrees per mouse count; 0 = no tilt */
+    int invert_y;         /* flip up/down */
+    double pitch_min_deg; /* lowest camera elevation above the aim point (degrees) */
+    double pitch_max_deg; /* highest camera elevation above the aim point (degrees) */
+    int instant_turn;     /* draw the view at the mouse angle at once, ahead of the game's camera glide */
+    double return_delay_s; /* hold the mouse angle this long before the game may swing back behind Ed */
+    /* Direct camera: the drawn view is built by the mod (pivot on Ed with a light spring, yaw and pitch
+       straight from the mouse, fixed distance), instead of being the game's lagging camera turned. */
+    int direct_camera;
+    double cam_distance;    /* distance from the aim point (game's own at rest: about 6.7) */
+    double base_pitch_deg;  /* elevation with no tilt (game's own: about 26) */
+    double follow_xy_s;     /* smoothing time of the pivot following Ed sideways/forwards (0 = locked) */
+    double follow_z_s;      /* smoothing time of the pivot following Ed up/down (jumps, stairs) */
+    double dist_return_s;   /* after a wall pulled the camera in, time to ease back out */
+    int game_collision;     /* pull in when the game's own camera is held close by a wall */
+    int cam_angle_vk;       /* the game's Camera Angle key (user's: Num4), to tell its jumps from the swing-back */
+    double coll_max_angle_deg; /* game-camera wall check: only when it is this close to our line of sight */
+    double approach_speed;  /* Ed moving towards the camera faster than this (units/s): ignore wall checks */
+    int sync_local_matrix;  /* also write it into the camera's own (local) matrix, [cam+0x20] */
+    int sync_cam_position;  /* also write the position (0 = direction only; the game keeps its own position) */
+    int trace_cam_writes;   /* research aid: log which game code writes the camera position (3 s) */
+    int camera_collision;   /* sweep the game's camera collision sphere along our line of sight */
+    int sync_game_camera;   /* write the drawn camera pose back into the game's camera object, so Ed's
+                               controls (and its wall checks) work from the camera you see */
+} cfg;
+
+static void load_config(void)
+{
+    cfg.sens_deg = ini_double(SECTION, "Sensitivity", 0.15);
+    cfg.invert_x = ini_int(SECTION, "InvertX", 0);
+    cfg.toggle_vk = ini_int(SECTION, "ToggleKey", VK_F8);
+    cfg.behind_deg = ini_double(SECTION, "BehindAngleDeg", 98.6);
+    cfg.lead_s = ini_double(SECTION, "LeadSeconds", 0.25);
+    cfg.block_game_mouse = ini_int(SECTION, "BlockGameMouse", 0);
+    cfg.tilt_sens_deg = ini_double(SECTION, "TiltSensitivity", 0.15);
+    cfg.invert_y = ini_int(SECTION, "InvertY", 0);
+    cfg.pitch_min_deg = ini_double(SECTION, "PitchMinDeg", -40.0);
+    cfg.pitch_max_deg = ini_double(SECTION, "PitchMaxDeg", 70.0);
+    cfg.instant_turn = ini_int(SECTION, "InstantTurn", 1);
+    cfg.return_delay_s = ini_double(SECTION, "ReturnDelaySeconds", 4.0);
+    cfg.direct_camera = ini_int(SECTION, "DirectCamera", 1);
+    cfg.cam_distance = ini_double(SECTION, "CameraDistance", 7.0);
+    cfg.coll_max_angle_deg = ini_double(SECTION, "CollisionMaxAngleDeg", 30.0);
+    cfg.approach_speed = ini_double(SECTION, "ApproachSpeed", 1.5);
+    cfg.base_pitch_deg = ini_double(SECTION, "DefaultPitchDeg", 26.0);
+    cfg.follow_xy_s = ini_double(SECTION, "FollowSmoothing", 0.08);
+    cfg.follow_z_s = ini_double(SECTION, "FollowSmoothingVertical", 0.20);
+    cfg.dist_return_s = ini_double(SECTION, "DistanceReturnSeconds", 0.30);
+    cfg.game_collision = ini_int(SECTION, "GameCollision", 1);
+    cfg.cam_angle_vk = ini_int(SECTION, "CameraAngleKey", VK_NUMPAD4);
+    cfg.sync_game_camera = ini_int(SECTION, "SyncGameCamera", 1);
+    cfg.sync_local_matrix = ini_int(SECTION, "SyncLocalMatrix", 1);
+    cfg.sync_cam_position = ini_int(SECTION, "SyncCameraPosition", 0);
+    cfg.trace_cam_writes = ini_int(SECTION, "TraceCameraWrites", 0);
+    cfg.camera_collision = ini_int(SECTION, "CameraCollision", 1);
+    if (cfg.cam_distance < 1.0)
+        cfg.cam_distance = 1.0;
+    if (cfg.dist_return_s < 0.01)
+        cfg.dist_return_s = 0.01;
+    if (cfg.pitch_max_deg < cfg.pitch_min_deg)
+        cfg.pitch_max_deg = cfg.pitch_min_deg;
+}
+
+/* ------------------------------------------------------------------ */
+/* state (in the loader's block, so it survives a reload)               */
+/* ------------------------------------------------------------------ */
+
+#define STATE_MAGIC 0x54544D32u /* change when the meaning of a field changes */
+
+struct camera_state {
+    uint32_t magic, size;
+    double world;          /* world-space camera angle around Ed that the mouse controls (radians) */
+    double omega;          /* smoothed mouse turn rate (radians/s), used for lead */
+    int active;            /* mouse has taken over the camera in this level */
+    int have_written;
+    uintptr_t last_cam;    /* camera object seen last frame */
+    float last_written;    /* value we wrote last frame */
+    int enabled_rt;        /* runtime on/off (toggle key) */
+    int prev_toggle;
+    LARGE_INTEGER qpf, prev_qpc;
+    DWORD stat_t0;
+    unsigned polls, writes, fails, look_frames;
+    long sum_dx, sum_dy;
+    /* Tilt (render-only): the drawn view is orbited up/down around the point the camera aims at. */
+    double tilt;           /* elevation offset added to the game's camera (radians) */
+    double tilt_e0;        /* game's own elevation, last frame */
+    unsigned tilt_frames, tilt_skips;
+    /* Instant turn: the drawn view is turned from the game camera's actual angle to world.
+       Off (0) after the Camera Angle key moved the camera, until the game camera has caught up,
+       so that key keeps its glide instead of snapping. */
+    int yaw_sync;
+    double yaw_max;        /* largest instant-turn correction this log period (radians) */
+    DWORD last_dx_tick;    /* GetTickCount of the last mouse X movement */
+    double stuck_s;        /* how long the game camera has failed to close a big gap, mouse idle */
+    double prev_gap;       /* |correction| last frame (radians) */
+    LARGE_INTEGER prev_view_qpc;
+    /* the game changing the target angle while the mouse is still (stats per log period) */
+    unsigned held, followed_small, followed_big;
+    double max_small_step;
+    /* direct camera */
+    double view_yaw;       /* drawn yaw: mouse steps at once, other changes (Camera Angle key) glide */
+    double piv[3], piv_vel[3];
+    int have_piv;
+    double dist_cur;
+    LARGE_INTEGER render_qpc;
+    unsigned direct_frames, coll_frames;
+    DWORD cam_key_tick;    /* GetTickCount when the Camera Angle key was last seen held */
+    unsigned sync_frames, early_syncs;
+};
+static struct camera_state *S;
+
+#define g_world         (S->world)
+#define g_omega         (S->omega)
+#define g_active        (S->active)
+#define g_have_written  (S->have_written)
+#define g_last_cam      (S->last_cam)
+#define g_last_written  (S->last_written)
+#define g_enabled_rt    (S->enabled_rt)
+#define g_prev_toggle   (S->prev_toggle)
+#define g_qpf           (S->qpf)
+#define g_prev_qpc      (S->prev_qpc)
+#define g_stat_t0       (S->stat_t0)
+#define g_polls         (S->polls)
+#define g_writes        (S->writes)
+#define g_fails         (S->fails)
+#define g_look_frames   (S->look_frames)
+#define g_sum_dx        (S->sum_dx)
+#define g_sum_dy        (S->sum_dy)
+#define g_tilt          (S->tilt)
+#define g_tilt_e0       (S->tilt_e0)
+#define g_tilt_frames   (S->tilt_frames)
+#define g_tilt_skips    (S->tilt_skips)
+#define g_yaw_sync      (S->yaw_sync)
+#define g_yaw_max       (S->yaw_max)
+#define g_last_dx_tick  (S->last_dx_tick)
+#define g_stuck_s       (S->stuck_s)
+#define g_prev_gap      (S->prev_gap)
+#define g_prev_view_qpc (S->prev_view_qpc)
+#define g_held          (S->held)
+#define g_followed_small (S->followed_small)
+#define g_followed_big  (S->followed_big)
+#define g_max_small_step (S->max_small_step)
+#define g_view_yaw      (S->view_yaw)
+
+/* ------------------------------------------------------------------ */
+/* camera control (game thread)                                         */
+/* ------------------------------------------------------------------ */
+
+#define TWO_PI 6.283185307179586
+#define DEG    (3.141592653589793 / 180.0)
+
+static double wrap_pi(double a) /* to [-pi, pi) */
+{
+    a = fmod(a + 3.141592653589793, TWO_PI);
+    if (a < 0)
+        a += TWO_PI;
+    return a - 3.141592653589793;
+}
+
+/* Direct camera pose from the current pivot, distance, drawn yaw and mouse pitch.
+   Y from the pivot to the camera, X horizontal to the side, Z = X x Y (camera up), C = position. */
+static void direct_pose(double X[3], double Y[3], double Z[3], double C[3], double dist)
+{
+    double lo = cfg.pitch_min_deg * DEG, hi = cfg.pitch_max_deg * DEG;
+    double e = cfg.base_pitch_deg * DEG + g_tilt;
+    e = e < lo ? lo : e > hi ? hi : e;
+    double cy = cos(g_view_yaw), sy = sin(g_view_yaw), ce = cos(e), se = sin(e);
+    Y[0] = ce * cy;
+    Y[1] = ce * sy;
+    Y[2] = se;
+    X[0] = sy;
+    X[1] = -cy;
+    X[2] = 0.0;
+    Z[0] = X[1] * Y[2] - X[2] * Y[1];
+    Z[1] = X[2] * Y[0] - X[0] * Y[2];
+    Z[2] = X[0] * Y[1] - X[1] * Y[0];
+    for (int i = 0; i < 3; i++)
+        C[i] = S->piv[i] + Y[i] * dist;
+}
+
+/* Write a pose into the game camera: the camera object's world matrix (+0x04 position, +0x10 and +0x34
+   3x3) and the game's own camera position that its camera logic works from (camera actor's mechanics
+   block +0x12C; measured trailing the drawn view by 2-5 units and 10-40 degrees when not synced). */
+#define MECH_CAM_POS 0x12Cu
+static unsigned g_local_syncs; /* not kept across reloads: only for the 5 s log line */
+static unsigned g_coll_rejected, g_coll_log_n; /* wall checks ignored (off our line of sight); detail lines logged */
+static DWORD g_coll_log_tick, g_approach_tick;
+static unsigned g_sweep_hits, g_sweep_calls, g_sweep_log_n; /* camera collision sweeps (5 s log line) */
+static DWORD g_sweep_log_tick;
+static double g_sweep_tmin = 1.0;
+static uint8_t g_sweep_last[0x80]; /* last hit's result block, for the log */
+static int write_game_camera(uintptr_t cam_m, uintptr_t actor, const double X[3], const double Y[3],
+                             const double Z[3], const double C[3])
+{
+    if (!mem_ok(cam_m, 0x58, WRITE_FLAGS))
+        return 0;
+    int ok = 1;
+    uintptr_t mech = rd32(actor + 0x14, &ok);
+    /* SyncCameraPosition=0: only the direction is written. The game then places its camera itself, and
+       its own wall handling keeps working (it misses a wall when its camera starts the frame behind it). */
+    int pos = cfg.sync_cam_position;
+    if (pos && ok && mem_ok(mech + MECH_CAM_POS, 12, WRITE_FLAGS)) {
+        float p[3] = {(float)C[0], (float)C[1], (float)C[2]};
+        memcpy((void *)(mech + MECH_CAM_POS), p, sizeof p);
+    }
+    float m[21];
+    for (int i = 0; i < 3; i++) {
+        m[i] = (float)C[i];
+        m[3 + i] = (float)X[i];
+        m[6 + i] = (float)Y[i];
+        m[9 + i] = (float)Z[i];
+    }
+    memcpy(m + 12, m + 3, 9 * sizeof(float)); /* second 3x3 holds the same values */
+    if (pos)
+        memcpy((void *)(cam_m + 4), m, sizeof m);
+    else
+        memcpy((void *)(cam_m + 0x10), m + 3, 18 * sizeof(float));
+    /* The camera object's other matrix ([cam+0x20], inside the camera actor's first data block, same
+       layout): the pose the game's camera logic keeps for itself. Measured trailing the drawn view by
+       up to 80 degrees and ~0.5 s when not synced, matching when Ed's movement keys go wrong. */
+    if (cfg.sync_local_matrix) {
+        uintptr_t cam = rd32(rd32(ADDR_CAM_SLOTS, &ok), &ok);
+        uintptr_t loc = rd32(cam + 0x20, &ok);
+        uintptr_t d3 = rd32(actor + 0x00, &ok);
+        if (ok && loc == d3 + 0x18 && loc != cam_m && mem_ok(loc, 0x58, WRITE_FLAGS)) {
+            if (pos)
+                memcpy((void *)(loc + 4), m, sizeof m);
+            else
+                memcpy((void *)(loc + 0x10), m + 3, 18 * sizeof(float));
+            g_local_syncs++;
+        }
+    }
+    return 1;
+}
+
+static void report_stats(void)
+{
+    DWORD now = GetTickCount();
+    if (g_stat_t0 == 0)
+        g_stat_t0 = now;
+    if (now - g_stat_t0 < 5000)
+        return;
+    tlog("last %.1fs: mouse reads %u, angle writes %u, pointer failures %u, look-mode frames %u, "
+         "mouse dx %ld dy %ld, world angle %.1f deg, active %d, enabled %d, "
+         "tilt %+.1f deg (game elevation %.1f), view frames changed %u, skipped %u, max turn ahead %.1f deg",
+         (now - g_stat_t0) / 1000.0, g_polls, g_writes, g_fails, g_look_frames, g_sum_dx, g_sum_dy,
+         g_world / DEG, g_active, g_enabled_rt, g_tilt / DEG, g_tilt_e0 / DEG, g_tilt_frames, g_tilt_skips,
+         g_yaw_max / DEG);
+    if (S->direct_frames)
+        tlog("  direct camera: %u frames, wall pull-in %u frames, distance now %.2f, game camera synced %u "
+             "(+%u at mouse read), local matrix %u, off-line wall checks ignored %u",
+             S->direct_frames, S->coll_frames, S->dist_cur, S->sync_frames, S->early_syncs, g_local_syncs,
+             g_coll_rejected);
+    if (g_sweep_calls)
+        tlog("    camera collision: %u sweeps, %u hits, closest %.2f of the way", g_sweep_calls, g_sweep_hits,
+             g_sweep_hits ? g_sweep_tmin : 1.0);
+    g_sweep_calls = g_sweep_hits = g_sweep_log_n = 0;
+    g_sweep_tmin = 1.0;
+    g_local_syncs = g_coll_rejected = g_coll_log_n = 0; /* up to 50 wall-check lines per 5 s */
+    S->direct_frames = S->coll_frames = S->sync_frames = S->early_syncs = 0;
+    if (g_held || g_followed_small || g_followed_big)
+        tlog("  game moved the camera target: held back %u, followed small %u, followed big (Camera Angle key) %u, "
+             "largest small step %.1f deg",
+             g_held, g_followed_small, g_followed_big, g_max_small_step / DEG);
+    g_stat_t0 = now;
+    g_yaw_max = 0.0;
+    g_held = g_followed_small = g_followed_big = 0;
+    g_max_small_step = 0.0;
+    g_polls = g_writes = g_fails = g_look_frames = g_tilt_frames = g_tilt_skips = 0;
+    g_sum_dx = g_sum_dy = 0;
+}
+
+static void on_mouse_frame(LONG dx, LONG dy)
+{
+    g_polls++;
+    g_sum_dx += dx;
+    g_sum_dy += dy;
+    report_stats();
+
+    int down = (GetAsyncKeyState(cfg.toggle_vk) & 0x8000) != 0;
+    if (down && !g_prev_toggle) {
+        g_enabled_rt = !g_enabled_rt;
+        g_active = 0;
+        g_tilt = 0.0;
+        tlog("mouse camera switched %s", g_enabled_rt ? "ON" : "OFF");
+    }
+    g_prev_toggle = down;
+    if (!g_enabled_rt)
+        return;
+    if (cfg.cam_angle_vk && (GetAsyncKeyState(cfg.cam_angle_vk) & 0x8000))
+        S->cam_key_tick = GetTickCount();
+
+    int ok = 1;
+    uintptr_t table = rd32(ADDR_CAM_SLOTS, &ok);
+    uintptr_t cam = rd32(table, &ok);
+    uintptr_t actor = rd32(cam + 0x04, &ok);
+    uintptr_t data = rd32(actor + 0x10, &ok);
+    uintptr_t set1 = rd32(data + 0x04, &ok);
+    uintptr_t set3 = rd32(data + 0x0C, &ok);
+    uintptr_t target = rd32(data + 0x10, &ok);
+    uintptr_t cam_m = rd32(cam + 0x24, &ok);
+    uintptr_t tgt_m = rd32(target + 0x24, &ok);
+    /* frame time, for the turn-rate estimate */
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (!g_qpf.QuadPart)
+        QueryPerformanceFrequency(&g_qpf);
+    double dt = g_prev_qpc.QuadPart ? (double)(now.QuadPart - g_prev_qpc.QuadPart) / g_qpf.QuadPart : 1.0 / 60;
+    g_prev_qpc = now;
+    if (dt <= 0.0 || dt > 0.25)
+        dt = 1.0 / 60;
+
+    if (!ok || !mem_ok(cam_m + 4, 12, READ_FLAGS) || !mem_ok(tgt_m + 4, 20, READ_FLAGS) ||
+        !mem_ok(set1 + SET_LOOK_FLAG, 4, READ_FLAGS) ||
+        !mem_ok(set1 + SET_ORBIT_ANGLE, 4, WRITE_FLAGS) || !mem_ok(set3 + SET_ORBIT_ANGLE, 4, WRITE_FLAGS)) {
+        g_fails++;
+        g_active = 0;
+        return;
+    }
+
+    if (cam != g_last_cam) {
+        tlog("camera object %08X (settings %08X / %08X, target %08X)", (unsigned)cam, (unsigned)set1,
+             (unsigned)set3, (unsigned)target);
+        g_last_cam = cam;
+        g_active = 0;
+        g_tilt = 0.0;
+        S->have_piv = 0;
+    }
+
+    /* Look mode (first person): leave the camera to the game. (A camera-near-Ed distance check
+       was tried and removed: it fired falsely when collisions pulled the camera in.) */
+    if (rdf(set1 + SET_LOOK_FLAG) != 0.0f) {
+        g_look_frames++;
+        g_omega = 0.0; /* keep g_world and g_tilt, so the camera returns to the mouse view after Look */
+        return;
+    }
+
+    /* Tilt: + mouse down (dy > 0) raises the camera, so the view looks further down.
+       Same limits as apply_tilt(): the result stays within [PitchMin, PitchMax], but a game
+       elevation that is already outside that range is never forced back into it. */
+    if (cfg.tilt_sens_deg > 0.0 && dy != 0) {
+        double t = g_tilt + dy * cfg.tilt_sens_deg * DEG * (cfg.invert_y ? -1.0 : 1.0);
+        double lo = cfg.pitch_min_deg * DEG - g_tilt_e0, hi = cfg.pitch_max_deg * DEG - g_tilt_e0;
+        if (lo > 0.0)
+            lo = 0.0;
+        if (hi < 0.0)
+            hi = 0.0;
+        g_tilt = t < lo ? lo : t > hi ? hi : t;
+    }
+
+    /* The game's target angle is relative to Ed's facing (task 3 tests):
+       world camera angle around Ed = target + Ed facing + BehindAngle (98.6 deg; target 0 = behind Ed). */
+    double cx = rdf(cam_m + 4), cy = rdf(cam_m + 8);
+    double ex = rdf(tgt_m + 4), ey = rdf(tgt_m + 8);
+    double face = atan2(rdf(tgt_m + 0x14), rdf(tgt_m + 0x10)); /* Ed's first rotation row */
+    double behind = cfg.behind_deg * DEG;
+    float game_angle = rdf(set1 + SET_ORBIT_ANGLE);
+    double step = dx * cfg.sens_deg * DEG * (cfg.invert_x ? -1.0 : 1.0); /* + = mouse right turns view right */
+
+    if (!g_active) {
+        if (dx == 0)
+            return;
+        g_world = atan2(cy - ey, cx - ex); /* start from where the camera is now: no jump */
+        g_omega = 0.0;
+        g_active = 1;
+        g_have_written = 0;
+        g_yaw_sync = 1;
+        g_view_yaw = g_world;
+        S->have_piv = 0;
+        tlog("mouse took over the camera at world angle %.1f deg (Ed facing %.1f deg)", g_world / DEG,
+             face / DEG);
+    } else if (dx == 0 && g_have_written && game_angle != 0.0f &&
+               fabs(wrap_pi(game_angle - g_last_written)) > 1e-3) {
+        /* The game changed the target angle since our last write. Two causes:
+           - the Camera Angle key (held now or within 0.6 s) -> follow at once;
+           - the game's automatic swing back behind Ed -> ignored (our write below puts the mouse
+             angle back) until the mouse has been still for ReturnDelaySeconds.
+           Step size can't tell them apart: the swing-back was measured jumping 3-30+ degrees. */
+        double change = fabs(wrap_pi(game_angle - g_last_written));
+        double idle_s = (GetTickCount() - g_last_dx_tick) / 1000.0;
+        int big = GetTickCount() - S->cam_key_tick < 600;
+        if (big || idle_s >= cfg.return_delay_s) {
+            if (big)
+                g_followed_big++;
+            else {
+                g_followed_small++;
+                if (change > g_max_small_step)
+                    g_max_small_step = change;
+            }
+            g_world = game_angle + face + behind; /* follow the game */
+            g_yaw_sync = 0;                       /* and let it glide there, no instant snap */
+        } else {
+            g_held++;
+            if (change > g_max_small_step)
+                g_max_small_step = change;
+        }
+    }
+
+    g_world = wrap_pi(g_world + step);
+    g_view_yaw = wrap_pi(g_view_yaw + step); /* mouse turns are drawn at once, never smoothed */
+
+    /* Early sync: the game reads the mouse at the start of its frame, before it moves Ed, so put this
+       frame's view (new mouse turn and tilt) into its camera now: Ed steers by it this same frame. */
+    if (cfg.direct_camera && cfg.sync_game_camera && S->have_piv) {
+        double X[3], Y[3], Z[3], C[3];
+        direct_pose(X, Y, Z, C, cfg.cam_distance); /* full distance: see build_direct_view */
+        if (write_game_camera(cam_m, actor, X, Y, Z, C))
+            S->early_syncs++;
+    }
+    if (dx != 0)
+        g_last_dx_tick = GetTickCount();
+
+    /* Lead: aim ahead by turn rate x LeadSeconds to cancel the game's camera smoothing delay.
+       It fades to zero once the mouse stops, so the camera settles exactly at g_world. */
+    g_omega += (step / dt - g_omega) * 0.35;
+    /* (not needed when the game camera is synced to the drawn view every frame: it has no lag to hide) */
+    double lead = (cfg.direct_camera && cfg.sync_game_camera) ? 0.0 : g_omega * cfg.lead_s;
+    double max_lead = 60.0 * DEG;
+    if (lead > max_lead)
+        lead = max_lead;
+    if (lead < -max_lead)
+        lead = -max_lead;
+
+    double game_target = fmod(g_world + lead - face - behind, TWO_PI);
+    if (game_target <= 0.0)
+        game_target += TWO_PI;
+    float w = (float)game_target;
+    if (w == 0.0f)
+        w = 1e-4f;
+    *(volatile float *)(set1 + SET_ORBIT_ANGLE) = w;
+    *(volatile float *)(set3 + SET_ORBIT_ANGLE) = w;
+    g_last_written = w;
+    g_have_written = 1;
+    g_writes++;
+}
+
+/* ------------------------------------------------------------------ */
+/* tilt: render-only view rotation (runs on the game thread, per frame) */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The camera world matrix W ([cam+0x24], same layout as the view block below) stores three axis
+ * triplets X, Y, Z at +0x10/+0x1C/+0x28 with X x Y = Z, and the position P at +0x04. X is the
+ * camera's horizontal side axis and Y points from the aim point back to the camera (the camera
+ * looks along -Y). Measured live, the view matrix the game builds from it is the inverse followed
+ * by the axis swap (x, y, z) -> (x, z, -y):
+ *     view triplet j = (X[j], Z[j], -Y[j])        for j = 0, 1, 2
+ *     view position  = (-X.P, -Z.P, Y.P)
+ * View block (0x58 bytes): +0x00 type, +0x04 position, +0x10 3x3, +0x34 second 3x3 (same values).
+ */
+static void view_from_axes(const double X[3], const double Y[3], const double Z[3], const double P[3],
+                           float pos[3], float rot[9])
+{
+    for (int j = 0; j < 3; j++) {
+        rot[3 * j + 0] = (float)X[j];
+        rot[3 * j + 1] = (float)Z[j];
+        rot[3 * j + 2] = (float)-Y[j];
+    }
+    pos[0] = (float)-(X[0] * P[0] + X[1] * P[1] + X[2] * P[2]);
+    pos[1] = (float)-(Z[0] * P[0] + Z[1] * P[1] + Z[2] * P[2]);
+    pos[2] = (float)(Y[0] * P[0] + Y[1] * P[1] + Y[2] * P[2]);
+}
+
+/* Critically damped spring towards target (no overshoot), frame-rate independent: the standard
+   approximation of the exact solution (as in Unity's SmoothDamp). tau = smoothing time; 0 = locked. */
+static double smooth_damp(double cur, double target, double *vel, double tau, double dt)
+{
+    if (tau <= 1e-4) {
+        *vel = 0.0;
+        return target;
+    }
+    double omega = 2.0 / tau, x = omega * dt;
+    double ex = 1.0 / (1.0 + x + 0.48 * x * x + 0.235 * x * x * x);
+    double change = cur - target;
+    double temp = (*vel + omega * change) * dt;
+    *vel = (*vel - omega * temp) * ex;
+    return target + (change + temp) * ex;
+}
+
+/* The game's own 'move an object with collision' routine, which its camera uses: sweeps the object's
+   collision sphere from one matrix to another (both: type, position, two copies of the 3x3) and reports the
+   first contact. Returns 1 on a hit; out+8 = how far along the sweep it stopped (0..1). Found by watching
+   which code writes the camera's position (TraceCameraWrites). Called only if its first bytes match. */
+#define ADDR_SWEEP 0x43C070u
+static const uint8_t SWEEP_SIG[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x70, 0xA0, 0xC0, 0xD6, 0x8B, 0x00};
+static int g_sweep_ok = -1; /* -1 not checked yet, 0 no, 1 yes */
+
+/* 1 and *t = fraction (0..1) of the way from 'from' to 'to' where the camera's sphere hits something,
+   0 = clear, -1 = not available */
+static int camera_sweep(uintptr_t cam, uintptr_t cam_m, const double from[3], const double to[3], double *t)
+{
+    if (g_sweep_ok < 0) {
+        g_sweep_ok = mem_ok(ADDR_SWEEP, sizeof SWEEP_SIG, READ_FLAGS) &&
+                     memcmp((const void *)ADDR_SWEEP, SWEEP_SIG, sizeof SWEEP_SIG) == 0;
+        tlog("camera collision: game's sweep routine %s", g_sweep_ok ? "found" : "NOT found (different exe?)");
+    }
+    if (!g_sweep_ok || !mem_ok(cam_m, 0x58, READ_FLAGS) || !mem_ok(cam, 0x30, READ_FLAGS))
+        return -1;
+    uint8_t m0[0x80] __attribute__((aligned(16))), m1[0x80] __attribute__((aligned(16)));
+    uint8_t out[0x100] __attribute__((aligned(16)));
+    memset(m0, 0, sizeof m0);
+    memcpy(m0, (const void *)cam_m, 0x58);
+    memcpy(m1, m0, sizeof m1);
+    float a[3] = {(float)from[0], (float)from[1], (float)from[2]};
+    float b[3] = {(float)to[0], (float)to[1], (float)to[2]};
+    memcpy(m0 + 4, a, sizeof a);
+    memcpy(m1 + 4, b, sizeof b);
+    memset(out, 0, sizeof out);
+    typedef int(__cdecl * sweep_fn)(void *out, void *obj, void *m_from, void *m_to);
+    int hit = ((sweep_fn)ADDR_SWEEP)(out, (void *)cam, m0, m1);
+    g_sweep_calls++;
+    if (hit != 1)
+        return 0;
+    float r;
+    memcpy(&r, out + 8, sizeof r);
+    if (!(r >= 0.0f && r <= 1.0f))
+        return 0;
+    *t = r;
+    g_sweep_hits++;
+    memcpy(g_sweep_last, out, sizeof g_sweep_last);
+    return 1;
+}
+
+/* Direct camera: build the whole gameplay view from the mouse and Ed's position.
+   E = Ed's position, P = the game camera's position (only used to notice walls). */
+static void build_direct_view(uint8_t *view, uintptr_t set1, uintptr_t cam_m, uintptr_t actor, const double E[3],
+                              const double P[3])
+{
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    double dt = S->render_qpc.QuadPart && g_qpf.QuadPart
+                    ? (double)(now.QuadPart - S->render_qpc.QuadPart) / g_qpf.QuadPart
+                    : 0.0;
+    S->render_qpc = now;
+
+    /* pivot: the point the camera looks at, following Ed through a light spring */
+    double T[3] = {E[0], E[1], E[2] + rdf(set1 + SET_AIM_HEIGHT)};
+    int snap = !S->have_piv || dt <= 0.0 || dt > 0.2;
+    if (!snap) {
+        double dx = S->piv[0] - T[0], dy = S->piv[1] - T[1], dz = S->piv[2] - T[2];
+        if (dx * dx + dy * dy + dz * dz > 25.0)
+            snap = 1; /* teleport, respawn, long pause */
+    }
+    if (snap) {
+        for (int i = 0; i < 3; i++) {
+            S->piv[i] = T[i];
+            S->piv_vel[i] = 0.0;
+        }
+        S->have_piv = 1;
+        g_view_yaw = g_world;
+    } else {
+        S->piv[0] = smooth_damp(S->piv[0], T[0], &S->piv_vel[0], cfg.follow_xy_s, dt);
+        S->piv[1] = smooth_damp(S->piv[1], T[1], &S->piv_vel[1], cfg.follow_xy_s, dt);
+        S->piv[2] = smooth_damp(S->piv[2], T[2], &S->piv_vel[2], cfg.follow_z_s, dt);
+        /* yaw: mouse steps were already added in on_mouse_frame; what is left (Camera Angle key,
+           swing back behind Ed) glides with a 0.15 s time constant */
+        double r = wrap_pi(g_world - g_view_yaw);
+        g_view_yaw = wrap_pi(g_view_yaw + r * (1.0 - exp(-dt / 0.15)));
+    }
+
+    /* distance: fixed; pulled in at once when the game's own camera is held close by a wall
+       (well inside its own wanted distance at +0x30), eased back out afterwards */
+    double want = cfg.cam_distance;
+    double X0[3], Y0[3], Z0[3], C0[3];
+    direct_pose(X0, Y0, Z0, C0, cfg.cam_distance);
+    /* Ed running towards the camera: the game then swings its own camera round to get behind him,
+       through or past him, so its distance says nothing about walls. Measured from the pivot's
+       velocity along our line of sight; held 0.5 s after, while the game's swing settles. */
+    {
+        double hy = sqrt(Y0[0] * Y0[0] + Y0[1] * Y0[1]);
+        double toward = hy > 1e-3 ? (S->piv_vel[0] * Y0[0] + S->piv_vel[1] * Y0[1]) / hy : 0.0;
+        double speed = sqrt(S->piv_vel[0] * S->piv_vel[0] + S->piv_vel[1] * S->piv_vel[1]);
+        if (toward > cfg.approach_speed && toward > 0.5 * speed)
+            g_approach_tick = GetTickCount();
+    }
+    int approaching = g_approach_tick && GetTickCount() - g_approach_tick < 500;
+    int swept = -1;
+    if (cfg.camera_collision) {
+        /* modern 'spring arm': sweep the game camera's own collision sphere from the point the camera looks
+           at out to where the camera should be; stop it where it first touches something */
+        int ok = 1;
+        uintptr_t cam = rd32(rd32(ADDR_CAM_SLOTS, &ok), &ok);
+        double t = 1.0;
+        swept = ok ? camera_sweep(cam, cam_m, S->piv, C0, &t) : -1;
+        if (swept == 1) {
+            want = t * cfg.cam_distance;
+            S->coll_frames++;
+            if (t < g_sweep_tmin)
+                g_sweep_tmin = t;
+            if (g_sweep_log_n < 2 && GetTickCount() - g_sweep_log_tick >= 1000) {
+                g_sweep_log_tick = GetTickCount();
+                g_sweep_log_n++;
+                float nrm[3], pt[3];
+                memcpy(nrm, g_sweep_last + 0x0C, sizeof nrm);
+                memcpy(pt, g_sweep_last + 0x18, sizeof pt);
+                tlog("  camera collision: hit at %.2f of the way -> distance %.2f (kind %lu, object %08lX, normal %.2f %.2f %.2f, "
+                     "point %.2f %.2f %.2f; look point %.2f %.2f %.2f)",
+                     t, want, *(DWORD *)g_sweep_last, *(DWORD *)(g_sweep_last + 0x6C), nrm[0], nrm[1], nrm[2], pt[0],
+                     pt[1], pt[2], S->piv[0], S->piv[1], S->piv[2]);
+            }
+        }
+    }
+    if (cfg.game_collision && swept < 0) {
+        double gd = sqrt((P[0] - T[0]) * (P[0] - T[0]) + (P[1] - T[1]) * (P[1] - T[1]) +
+                         (P[2] - T[2]) * (P[2] - T[2]));
+        double gwant = rdf(set1 + 0x30);
+        if (gwant > 0.5 && gd < 0.6 * gwant && gd < want) {
+            /* A wall pushes the game camera in along the line from the point it looks at to the camera
+               you see (it starts each frame from our synced pose). When Ed runs towards the camera the
+               game instead swings its camera round to get behind him, passing close to him off that
+               line: not a wall. Accept the pull-in only when the game camera is near our line of sight. */
+            double along = (P[0] - T[0]) * Y0[0] + (P[1] - T[1]) * Y0[1] + (P[2] - T[2]) * Y0[2];
+            double c = gd > 1e-3 ? along / gd : 1.0;
+            double off_deg = acos(c > 1.0 ? 1.0 : c < -1.0 ? -1.0 : c) / DEG;
+            int accept = off_deg <= cfg.coll_max_angle_deg && !approaching;
+            if (accept) {
+                want = gd;
+                S->coll_frames++;
+            } else {
+                g_coll_rejected++;
+            }
+            if (g_coll_log_n < 50 && GetTickCount() - g_coll_log_tick >= 100) {
+                g_coll_log_tick = GetTickCount();
+                g_coll_log_n++;
+                tlog("  wall check: game camera %.2f from the look point (wants %.2f), %.0f deg off our line "
+                     "of sight%s -> %s",
+                     gd, gwant, off_deg, approaching ? ", Ed running at the camera" : "", accept ? "pull in" : "ignored");
+            }
+        }
+    }
+    if (want < 0.5)
+        want = 0.5;
+    if (snap || want < S->dist_cur)
+        S->dist_cur = want;
+    else
+        S->dist_cur += (want - S->dist_cur) * (1.0 - exp(-dt / cfg.dist_return_s));
+
+    double X[3], Y[3], Z[3], C[3];
+    direct_pose(X, Y, Z, C, S->dist_cur);
+
+    float vpos[3], vrot[9];
+    view_from_axes(X, Y, Z, C, vpos, vrot);
+    memcpy(view + 0x04, vpos, sizeof vpos);
+    memcpy(view + 0x10, vrot, sizeof vrot);
+    memcpy(view + 0x34, vrot, sizeof vrot);
+    S->direct_frames++;
+
+    /* Sync: this runs while the game draws, after its camera update for this frame. Putting our pose
+       into the camera object's world matrix means the game's camera update starts from the camera
+       you see. (on_mouse_frame syncs again at the start of the next frame, with that frame's mouse.) */
+    /* At the full distance, not the pulled-in one: the game moves its camera back out only slowly
+       (~0.6 units/s), so handing it a pulled-in pose kept it close, which read as a wall again next
+       frame and held the view near Ed for seconds. Same direction, so Ed's controls are unchanged. */
+    if (cfg.sync_game_camera && write_game_camera(cam_m, actor, X0, Y0, Z0, C0))
+        S->sync_frames++;
+}
+
+static void apply_tilt(uint8_t *view)
+{
+    if (!g_enabled_rt)
+        return;
+
+    int ok = 1;
+    uintptr_t table = rd32(ADDR_CAM_SLOTS, &ok);
+    uintptr_t cam = rd32(table, &ok);
+    uintptr_t actor = rd32(cam + 0x04, &ok);
+    uintptr_t data = rd32(actor + 0x10, &ok);
+    uintptr_t set1 = rd32(data + 0x04, &ok);
+    uintptr_t target = rd32(data + 0x10, &ok);
+    uintptr_t cam_m = rd32(cam + 0x24, &ok);
+    uintptr_t tgt_m = rd32(target + 0x24, &ok);
+    if (!ok || !mem_ok(cam_m, 0x58, READ_FLAGS) || !mem_ok(tgt_m + 4, 12, READ_FLAGS) ||
+        !mem_ok(set1 + SET_LOOK_FLAG, SET_AIM_HEIGHT + 8 - SET_LOOK_FLAG, READ_FLAGS))
+        return;
+    if (rdf(set1 + SET_LOOK_FLAG) != 0.0f)
+        return; /* Look mode: untouched */
+
+    const volatile float *w = (const volatile float *)(cam_m + 4);
+    double P[3] = {w[0], w[1], w[2]};
+    double X[3] = {w[3], w[4], w[5]};
+    double Y[3] = {w[6], w[7], w[8]};
+    double Z[3] = {w[9], w[10], w[11]};
+
+    /* the game's own elevation: Y is the unit vector from the aim point to the camera */
+    double e0 = asin(Y[2] > 1.0 ? 1.0 : Y[2] < -1.0 ? -1.0 : Y[2]);
+    int direct = cfg.direct_camera && g_active;
+    g_tilt_e0 = direct ? cfg.base_pitch_deg * DEG : e0; /* the mouse tilt limits are relative to this */
+
+    /* Instant turn: how far the game camera's actual angle around Ed is behind the mouse angle */
+    double E[3] = {rdf(tgt_m + 4), rdf(tgt_m + 8), rdf(tgt_m + 12)};
+    double dyaw = 0.0;
+    if (cfg.instant_turn && g_active && hypot(P[0] - E[0], P[1] - E[1]) > 0.3) {
+        double diff = wrap_pi(g_world - atan2(P[1] - E[1], P[0] - E[0]));
+        if (!g_yaw_sync && fabs(diff) < 2.0 * DEG)
+            g_yaw_sync = 1; /* the game camera has caught up after a Camera Angle key glide */
+        if (g_yaw_sync) {
+            /* Any gap is fine while the game camera is still gliding after the mouse: the view is a
+               rotation, so even a gap past 180 degrees draws the right picture. Only if the game
+               camera stops following (mouse idle 0.3 s, gap over 30 degrees and not shrinking for
+               1.5 s, e.g. a scripted camera zone holding the angle) does the mouse adopt the game's
+               angle, so the picture never stays detached from the real camera. */
+            LARGE_INTEGER now;
+            QueryPerformanceCounter(&now);
+            double dt = g_prev_view_qpc.QuadPart && g_qpf.QuadPart
+                            ? (double)(now.QuadPart - g_prev_view_qpc.QuadPart) / g_qpf.QuadPart
+                            : 0.0;
+            g_prev_view_qpc = now;
+            if (dt < 0.0 || dt > 0.25)
+                dt = 0.0;
+            double gap = fabs(diff);
+            int idle = GetTickCount() - g_last_dx_tick > 300;
+            if (idle && gap > 30.0 * DEG && dt > 0.0 && (g_prev_gap - gap) / dt < 5.0 * DEG)
+                g_stuck_s += dt;
+            else
+                g_stuck_s = 0.0;
+            g_prev_gap = gap;
+            if (g_stuck_s > 1.5) {
+                tlog("game camera stopped following the mouse (gap %.0f deg); mouse angle re-synced to it",
+                     diff / DEG);
+                g_world = wrap_pi(g_world - diff);
+                g_omega = 0.0;
+                g_stuck_s = 0.0;
+            } else {
+                dyaw = diff;
+            }
+        }
+    }
+    if (!direct && fabs(g_tilt) < 1e-6 && fabs(dyaw) < 1e-6)
+        return;
+
+    /* Only touch a view that is exactly the gameplay camera's: rebuild it from W and compare. */
+    float vpos[3], vrot[9];
+    view_from_axes(X, Y, Z, P, vpos, vrot);
+    const float *src_pos = (const float *)(view + 0x04);
+    const float *src_rot = (const float *)(view + 0x10);
+    const float *src_rot2 = (const float *)(view + 0x34);
+    for (int i = 0; i < 3; i++)
+        if (fabsf(vpos[i] - src_pos[i]) > 0.05f + 1e-4f * fabsf(src_pos[i]))
+            ok = 0;
+    for (int i = 0; i < 9; i++)
+        if (fabsf(vrot[i] - src_rot[i]) > 2e-3f || fabsf(src_rot2[i] - src_rot[i]) > 1e-4f)
+            ok = 0;
+    if (!ok) {
+        g_tilt_skips++;
+        return;
+    }
+
+    if (direct) {
+        build_direct_view(view, set1, cam_m, actor, E, P);
+        g_tilt_frames++;
+        return;
+    }
+
+    /* distance from the camera back along its view ray to the aim point (Ed + aim height) */
+    double A[3] = {E[0], E[1], E[2] + rdf(set1 + SET_AIM_HEIGHT)};
+    double d = (P[0] - A[0]) * Y[0] + (P[1] - A[1]) * Y[1] + (P[2] - A[2]) * Y[2];
+    if (!(d > 0.3 && d < 60.0)) {
+        g_tilt_skips++;
+        return;
+    }
+
+    /* instant turn: rotate the whole camera about the vertical axis through Ed by dyaw
+       (d is unchanged by this, since the aim point is on that axis) */
+    if (dyaw != 0.0) {
+        double c = cos(dyaw), s = sin(dyaw);
+        double *v[3] = {X, Y, Z};
+        for (int k = 0; k < 3; k++) {
+            double x = v[k][0], y = v[k][1];
+            v[k][0] = x * c - y * s;
+            v[k][1] = x * s + y * c;
+        }
+        double rx = P[0] - A[0], ry = P[1] - A[1];
+        P[0] = A[0] + rx * c - ry * s;
+        P[1] = A[1] + rx * s + ry * c;
+        if (fabs(dyaw) > g_yaw_max)
+            g_yaw_max = fabs(dyaw);
+    }
+
+    /* clamp the tilted elevation into [PitchMin, PitchMax], widened to include the game's own */
+    double lo = cfg.pitch_min_deg * DEG, hi = cfg.pitch_max_deg * DEG;
+    if (e0 < lo)
+        lo = e0;
+    if (e0 > hi)
+        hi = e0;
+    double e = e0 + g_tilt;
+    e = e < lo ? lo : e > hi ? hi : e;
+    double delta = e - e0, c = cos(delta), s = sin(delta);
+
+    /* orbit about the camera's side axis X through the point on the view ray at distance d:
+       Y' = Y cos + Z sin, Z' = Z cos - Y sin (X x Y = Z), P' = pivot + Y' d */
+    double Y2[3], Z2[3], P2[3];
+    for (int i = 0; i < 3; i++) {
+        double pivot = P[i] - Y[i] * d;
+        Y2[i] = Y[i] * c + Z[i] * s;
+        Z2[i] = Z[i] * c - Y[i] * s;
+        P2[i] = pivot + Y2[i] * d;
+    }
+    view_from_axes(X, Y2, Z2, P2, vpos, vrot);
+    memcpy(view + 0x04, vpos, sizeof vpos);
+    memcpy(view + 0x10, vrot, sizeof vrot);
+    memcpy(view + 0x34, vrot, sizeof vrot);
+    g_tilt_frames++;
+}
+
+/* ------------------------------------------------------------------ */
+/* Research aid (TraceCameraWrites=1, off by default): for 3 seconds, note which game code writes the   */
+/* game camera's position, using the CPU's debug registers on the game thread (watch only: nothing in   */
+/* the game is changed). Logs each writing instruction with the calls on its stack, then switches off.  */
+/* ------------------------------------------------------------------ */
+#define TRACE_MAX 24
+#define TRACE_STACK 128
+#define CODE_LO 0x401000u
+#define CODE_HI 0x4D10B4u
+struct trace_hit {
+    DWORD eip, dr, count;
+    DWORD stack[TRACE_STACK];
+};
+static struct trace_hit g_tr[TRACE_MAX];
+static volatile LONG g_tr_n, g_tr_total, g_tr_on, g_tr_done;
+static PVOID g_tr_veh;
+static DWORD g_tr_tid, g_tr_t0;
+
+static LONG CALLBACK trace_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_tr_on || ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP)
+        return EXCEPTION_CONTINUE_SEARCH;
+    CONTEXT *c = ep->ContextRecord;
+    DWORD hit = c->Dr6 & 0xF;
+    if (!hit)
+        return EXCEPTION_CONTINUE_SEARCH;
+    c->Dr6 = 0;
+    InterlockedIncrement(&g_tr_total);
+    DWORD dr = (hit & 1) ? 0 : (hit & 2) ? 1 : (hit & 4) ? 2 : 3;
+    LONG n = g_tr_n;
+    for (LONG i = 0; i < n; i++)
+        if (g_tr[i].eip == c->Eip && g_tr[i].dr == dr) {
+            g_tr[i].count++;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    if (n < TRACE_MAX) {
+        g_tr[n].eip = c->Eip;
+        g_tr[n].dr = dr;
+        g_tr[n].count = 1;
+        if (mem_ok(c->Esp, sizeof g_tr[n].stack, READ_FLAGS))
+            memcpy(g_tr[n].stack, (void *)(uintptr_t)c->Esp, sizeof g_tr[n].stack);
+        g_tr_n = n + 1;
+    }
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+struct dr_job {
+    DWORD tid, a[3];
+    int on;
+};
+static DWORD WINAPI dr_apply(LPVOID p)
+{
+    struct dr_job *j = (struct dr_job *)p;
+    HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, j->tid);
+    if (!t)
+        return 1;
+    DWORD r = 2;
+    if (SuspendThread(t) != (DWORD)-1) {
+        CONTEXT c;
+        memset(&c, 0, sizeof c);
+        c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        if (GetThreadContext(t, &c)) {
+            c.Dr0 = j->on ? j->a[0] : 0;
+            c.Dr1 = j->on ? j->a[1] : 0;
+            c.Dr2 = j->on ? j->a[2] : 0;
+            c.Dr3 = 0;
+            DWORD dr7 = 0;
+            for (int i = 0; j->on && i < 3; i++)
+                if (j->a[i]) /* local enable; RW=01 (writes), LEN=11 (4 bytes) */
+                    dr7 |= (1u << (i * 2)) | (0xDu << (16 + i * 4));
+            c.Dr7 = dr7;
+            c.Dr6 = 0;
+            r = SetThreadContext(t, &c) ? 0 : 3;
+        }
+        ResumeThread(t);
+    }
+    CloseHandle(t);
+    return r;
+}
+/* the debug registers of a thread can't be set from that thread itself: use a helper thread then */
+static int set_watch(DWORD tid, const DWORD a[3], int on)
+{
+    struct dr_job j = {tid, {a ? a[0] : 0, a ? a[1] : 0, a ? a[2] : 0}, on};
+    if (GetCurrentThreadId() != tid)
+        return dr_apply(&j) == 0;
+    HANDLE h = CreateThread(NULL, 0, dr_apply, &j, 0, NULL);
+    if (!h)
+        return 0;
+    DWORD code = 9;
+    WaitForSingleObject(h, 3000);
+    GetExitCodeThread(h, &code);
+    CloseHandle(h);
+    return code == 0;
+}
+
+static int looks_like_return(DWORD v)
+{
+    if (v < CODE_LO + 8 || v >= CODE_HI)
+        return 0;
+    const uint8_t *b = (const uint8_t *)(uintptr_t)v;
+    return b[-5] == 0xE8 || (b[-6] == 0xFF && (b[-5] & 0x38) == 0x10) ||
+           (b[-3] == 0xFF && (b[-2] & 0x38) == 0x10) || (b[-2] == 0xFF && (b[-1] & 0x38) == 0x10);
+}
+
+static void trace_frame(void)
+{
+    if (!cfg.trace_cam_writes || g_tr_done)
+        return;
+    if (!g_tr_on) {
+        int ok = 1;
+        uintptr_t cam = rd32(rd32(ADDR_CAM_SLOTS, &ok), &ok);
+        uintptr_t actor = rd32(cam + 4, &ok), cam_m = rd32(cam + 0x24, &ok), loc = rd32(cam + 0x20, &ok);
+        uintptr_t mech = rd32(actor + 0x14, &ok);
+        if (!ok || !loc || !cam_m || !mech)
+            return;
+        DWORD a[3] = {(DWORD)(loc + 4), (DWORD)(mech + MECH_CAM_POS), (DWORD)(cam_m + 4)};
+        g_tr_veh = AddVectoredExceptionHandler(1, trace_veh);
+        g_tr_tid = GetCurrentThreadId();
+        g_tr_on = 1;
+        g_tr_t0 = GetTickCount();
+        if (!g_tr_veh || !set_watch(g_tr_tid, a, 1)) {
+            g_tr_on = 0;
+            g_tr_done = 1;
+            tlog("trace: could not set the write watch");
+            return;
+        }
+        tlog("trace: watching writes to local matrix pos %08lX, mech+0x12C %08lX, global matrix pos %08lX "
+             "on thread %lu for 3 s", a[0], a[1], a[2], g_tr_tid);
+        return;
+    }
+    if (GetTickCount() - g_tr_t0 < 3000)
+        return;
+    set_watch(g_tr_tid, NULL, 0);
+    g_tr_on = 0;
+    g_tr_done = 1;
+    static const char *what[] = {"local matrix pos", "mech+0x12C", "global matrix pos", "?"};
+    tlog("trace: %ld writes seen, %ld places", g_tr_total, g_tr_n);
+    for (LONG i = 0; i < g_tr_n; i++) {
+        char line[600];
+        int len = wsprintfA(line, "trace: %s written before %08lX x%lu; returns on stack:", what[g_tr[i].dr],
+                            g_tr[i].eip, g_tr[i].count);
+        int shown = 0;
+        for (int k = 0; k < TRACE_STACK && shown < 14 && len < 560; k++)
+            if (looks_like_return(g_tr[i].stack[k])) {
+                len += wsprintfA(line + len, " +%X:%08lX", k * 4, g_tr[i].stack[k]);
+                shown++;
+            }
+        tlog("%s", line);
+    }
+}
+
+static void trace_stop(void)
+{
+    if (g_tr_on) {
+        set_watch(g_tr_tid, NULL, 0);
+        g_tr_on = 0;
+    }
+    if (g_tr_veh) {
+        RemoveVectoredExceptionHandler(g_tr_veh);
+        g_tr_veh = NULL;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* the module                                                           */
+/* ------------------------------------------------------------------ */
+
+static int camera_init(void *state)
+{
+    load_config();
+    S = (struct camera_state *)state;
+    if (S->magic != STATE_MAGIC || S->size != sizeof *S) {
+        memset(S, 0, sizeof *S);
+        S->magic = STATE_MAGIC;
+        S->size = sizeof *S;
+        g_enabled_rt = 1;
+        g_tilt_e0 = 25.8 * DEG;
+        tlog("camera: fresh state");
+    } else {
+        tlog("camera: state kept (world angle %.1f deg, tilt %+.1f deg, enabled %d)", g_world / DEG, g_tilt / DEG,
+             g_enabled_rt);
+    }
+    tlog("camera settings: Sensitivity %.3f, InvertX %d, ToggleKey 0x%02X, BehindAngle %.1f, LeadSeconds %.2f, "
+         "BlockGameMouse %d, InstantTurn %d, ReturnDelay %.1fs, TiltSensitivity %.3f, InvertY %d, pitch %.0f..%.0f deg",
+         cfg.sens_deg, cfg.invert_x, cfg.toggle_vk, cfg.behind_deg, cfg.lead_s, cfg.block_game_mouse,
+         cfg.instant_turn, cfg.return_delay_s, cfg.tilt_sens_deg, cfg.invert_y, cfg.pitch_min_deg,
+         cfg.pitch_max_deg);
+    tlog("camera direct: DirectCamera %d, CameraDistance %.2f, DefaultPitch %.1f, FollowSmoothing %.3f/%.3fs, "
+         "DistanceReturn %.2fs, CameraCollision %d, GameCollision %d",
+         cfg.direct_camera, cfg.cam_distance, cfg.base_pitch_deg, cfg.follow_xy_s, cfg.follow_z_s,
+         cfg.dist_return_s, cfg.camera_collision, cfg.game_collision);
+    return 1;
+}
+
+static void camera_shutdown(void) { trace_stop(); }
+
+static void camera_mouse(long *mouse_state, int valid)
+{
+    LONG dx = 0, dy = 0;
+    if (valid && mouse_state) {
+        dx = mouse_state[0];
+        dy = mouse_state[1];
+        if (cfg.block_game_mouse)
+            mouse_state[0] = mouse_state[1] = 0;
+    }
+    on_mouse_frame(dx, dy);
+    trace_frame();
+}
+
+static void camera_view(uint8_t *view) { apply_tilt(view); }
+
+const qol_module camera_module = {
+    "Camera", sizeof(struct camera_state), camera_init, camera_shutdown, camera_mouse, camera_view,
+};
