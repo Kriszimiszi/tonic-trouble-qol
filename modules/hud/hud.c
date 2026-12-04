@@ -32,6 +32,10 @@
 #define ADDR_SEND_OBJECT 0x4460C0u
 static const uint8_t SIG_SEND_OBJECT[] = {0x8B, 0x44, 0x24, 0x08, 0x83, 0xEC, 0x08, 0x66, 0x81, 0x38, 0xC4, 0x09};
 
+/* (?, letter, ...): draws one text glyph through ADDR_SEND_OBJECT; the only caller of it for text */
+#define ADDR_TEXT_LETTER 0x4CEDA0u
+static const uint8_t SIG_TEXT_LETTER[] = {0x8B, 0x44, 0x24, 0x08, 0x56, 0x50, 0xE8};
+
 #define ADDR_CUR_MATRIX  0x93E2A4u /* -> current object matrix (world), top of the game's matrix stack */
 #define ADDR_DEVICES     0x93E2C0u /* -> device structs by index; device +0x6C + 4*viewport -> viewport attributes */
 #define ADDR_DEVICE_ID   0x8BE064u /* word: the game's display device */
@@ -42,7 +46,9 @@ static const uint8_t SIG_SEND_OBJECT[] = {0x8B, 0x44, 0x24, 0x08, 0x83, 0xEC, 0x
    moved in play before, at the same spot, are moved (the HUD; the list survives a hot reload). The menu's arrow is
    a free cursor the game keeps inside the 4:3 area; it gets a smooth version of the HUD's move: none up to
    MENU_RAMP_IN (past the menu's own text), growing to the full move at MENU_RAMP_OUT (where the HUD's side items
-   start), so over a HUD item it sits where that item is drawn, and the game's own aim still matches. */
+   start), so over a HUD item it sits where that item is drawn, and the game's own aim still matches. Menu text
+   (the Controls screen's letters reach past MENU_RAMP_IN) is told apart by being drawn from the game's letter
+   routine, and is never moved by the ramp. */
 #define ADDR_FRAME_FN    0x4D9214u /* -> frame function */
 #define FRAME_GAMEPLAY   0x4289E0u /* gameplay (0x412C70 = menu screens) */
 #define ADDR_GAME_STATE  0x8BDA80u /* byte: 0x12 / 0x13 = the in-game menu is drawn over the game (0x0A = play) */
@@ -170,6 +176,8 @@ static void remember(uint32_t obj, double x, double y, double z)
 }
 
 static unsigned g_frames; /* HUD frames since loading */
+static int g_in_text;     /* inside the game's letter routine: the object being sent is a text glyph */
+static int g_menu_seen, g_menu_text; /* one-off check that menu text is recognised */
 static int g_logged;
 
 static uintptr_t hud_camera(void)
@@ -188,6 +196,12 @@ static uintptr_t hud_camera(void)
 
 static int hud_hook(uint32_t addr, uint32_t *args, game_fn_t orig, uint32_t *ret)
 {
+    if (addr == ADDR_TEXT_LETTER) {
+        g_in_text++;
+        *ret = orig(args[0], args[1], args[2], args[3]);
+        g_in_text--;
+        return 1;
+    }
     if (addr != ADDR_SEND_OBJECT)
         return 0;
     int ok = 1;
@@ -264,8 +278,16 @@ static int hud_hook(uint32_t addr, uint32_t *args, game_fn_t orig, uint32_t *ret
         return 1;
     }
 
+    if (in_menu && g_menu_seen < 400) {
+        g_menu_text += g_in_text > 0;
+        if (++g_menu_seen == 400)
+            tlog("hud: in-game menu, %d of 400 objects drawn as text", g_menu_text);
+    }
+
     double ramp = 1.0;
-    if (in_menu && !known) {
+    if (in_menu && !known && g_in_text > 0) {
+        ramp = 0; /* menu text stays where the game put it */
+    } else if (in_menu && !known) {
         ramp = (fabs(ndc43) - MENU_RAMP_IN) / (MENU_RAMP_OUT - MENU_RAMP_IN);
         ramp = ramp < 0 ? 0 : ramp > 1 ? 1 : ramp;
     }
@@ -328,11 +350,15 @@ static int hud_init(void *state)
     cfg.log = ini_int(SECTION, "LogObjects", 0);
     g_logged = 0;
     g_frames = 0;
+    g_in_text = 0;
+    g_menu_seen = g_menu_text = 0;
     g_nrows[0] = g_nrows[1] = g_nobjs[0] = g_nobjs[1] = 0;
     if (!game_hook(ADDR_SEND_OBJECT, SIG_SEND_OBJECT, sizeof SIG_SEND_OBJECT, 7)) {
         tlog("hud: the game's object drawing code is not as expected; HUD left as it is");
         return 0;
     }
+    if (!game_hook(ADDR_TEXT_LETTER, SIG_TEXT_LETTER, sizeof SIG_TEXT_LETTER, 6))
+        tlog("hud: the game's letter drawing code is not as expected; menu text past the middle may move");
     tlog("hud: CenterZone %.2f, EdgeInset %.1f%%, LogObjects %d", cfg.center_zone, cfg.inset * 100.0, cfg.log);
     return 1;
 }
