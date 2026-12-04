@@ -838,6 +838,27 @@ static int camera_sweep(uintptr_t cam, uintptr_t cam_m, const double from[3], co
     return 1;
 }
 
+/* Aim height for the direct camera's pivot. The game's settings give 1.35 in play, but 0 while a dialogue box
+   is open: the pivot then sat at Ed's feet, so the collision sweep started half inside the floor and missed the
+   floor and the walls (the sweep ignores surfaces it starts inside). Below 0.5 the last good value is used. */
+#define AIM_HEIGHT_DEFAULT 1.35
+static double g_aim_good = AIM_HEIGHT_DEFAULT;
+static int g_aim_low_logged;
+static double direct_aim_height(uintptr_t set1)
+{
+    double h = rdf(set1 + SET_AIM_HEIGHT);
+    if (h >= 0.5 && h < 10.0) {
+        g_aim_good = h;
+        g_aim_low_logged = 0;
+        return h;
+    }
+    if (!g_aim_low_logged) {
+        g_aim_low_logged = 1;
+        tlog("  direct camera: game aim height %.2f (dialogue?), keeping %.2f", h, g_aim_good);
+    }
+    return g_aim_good;
+}
+
 /* Direct camera: build the whole gameplay view from the mouse and Ed's position.
    E = Ed's position, P = the game camera's position (only used to notice walls). */
 static void build_direct_view(uint8_t *view, uintptr_t set1, uintptr_t cam_m, uintptr_t actor, const double E[3],
@@ -851,7 +872,7 @@ static void build_direct_view(uint8_t *view, uintptr_t set1, uintptr_t cam_m, ui
     S->render_qpc = now;
 
     /* pivot: the point the camera looks at, following Ed through a light spring */
-    double T[3] = {E[0], E[1], E[2] + rdf(set1 + SET_AIM_HEIGHT)};
+    double T[3] = {E[0], E[1], E[2] + direct_aim_height(set1)};
     int snap = !S->have_piv || dt <= 0.0 || dt > 0.2;
     if (!snap) {
         double dx = S->piv[0] - T[0], dy = S->piv[1] - T[1], dz = S->piv[2] - T[2];

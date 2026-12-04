@@ -24,6 +24,15 @@ A second routine around `0x418F55` (word-wrapped text; `^` marks line breaks) dr
 
 **What the mod does:** after `0x445AE0` returns for the box's material, it sets the left and right globals to the dialogue glyphs' extent from the previous frame plus `DialogueBoxPadding`, never wider than the game's edges. At the next `0x43EFD0` it puts the game's edges back (and passes them on in place of the narrowed ones), so nothing after the box sees the change. Glyphs are counted between one box and the next. With no glyphs seen, the box is left as the game draws it.
 
+## The camera during dialogue
+- While a dialogue box is open, the camera settings' aim height (set `+0x2C`, normally 1.35) reads **0**. The game's own camera stops moving (its position stays where it was when the dialogue opened), and the frame rate of the mouse reads drops to about 20 per second.
+- The direct camera put its pivot at Ed + aim height, so in dialogue the pivot sat at Ed's feet, on the floor. The collision sweep (`0x43C070`) starts from the pivot, so its sphere began half inside the floor. The sweep ignores surfaces it starts inside, so the camera passed through the floor and the walls next to Ed. The sweeps themselves still ran and found other surfaces.
+- **What the mod does:** below 0.5 it keeps the last good aim height (1.35 until one is seen), so the pivot stays at chest height through the dialogue (`direct_aim_height` in `modules/camera/camera.c`).
+- **Other ways the sweep can return no hit** (from its disassembly, none seen in dialogue):
+  - the debug no-collision byte `[0x8BD6C0]`, which an action toggles;
+  - a null mechanics block (`[actor+0x14]`);
+  - the camera's zone lists (mechanics block `+0x20..+0x2C`). These were unchanged in dialogue.
+
 ## Scrolling
 - The dialogue scrolls through two input actions (table described in `02-camera-memory-map.md` section 8), neither shown in the Controls menu nor saved in `Current.cfg`:
   - `ScrollUp` = Or(KeyPressed 208 (down arrow), JoyOrPadPressed 0 1);
