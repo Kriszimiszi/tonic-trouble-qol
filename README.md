@@ -100,7 +100,7 @@ Each module has its own section, with `Enabled=0` to switch it off.
 | `modules\camera\` | The camera module |
 | `modules\controls\` | The Controls module (mouse buttons in the game's Controls menu) |
 | `tests\` | `core_test.c` loads the core twice, as a hot reload does, and checks that module state carries over, that a mismatched interface is refused, the Controls module's binding, menu name and save conversion on a fake action, and that it takes a binding back from `TTQoL-controls.ini` after losing its state. `proxy_test.c` checks that the proxy passes winmm calls through |
-| `docs\research\` | What is known about the game's camera: the research brief and the memory map |
+| `docs\research\` | Research notes: the camera research brief, the memory map and the controls research |
 | `TTQoL.ini` | Settings template |
 
 ## Build
