@@ -17,6 +17,12 @@
  * arrow keys and the pad. Each gets a keyword list of its own, Or(its own keywords, ActionOn Down_Key / Up_Key), so
  * whatever key moves Ed forward / back also scrolls. The lists live in this module's state slice (it survives a
  * reload), and the game's own lists are put back when the module stops.
+ *
+ * And it stops the key that closes a dialogue from also making Ed jump: the game's EndDial follows Jump_Key and
+ * Jump_Pad directly, and Ed jumps on Button_Jump, built from the same two. While a dialogue box is drawn, and
+ * after it until the jump key / button is let go, Button_Jump gets a keyword list of this module's that is never
+ * on: And(ActionOn Jump_Key, ActionOff Jump_Key), a list of valid keywords (Button_JumpOffWater refers to
+ * Button_Jump, so it is not left empty).
  * Research: docs/research/03-controls-research.md, 07-dialogue-research.md.
  *
  * Runs inside TTQoL.dll (core/core.c). Settings: [Controls] in TTQoL.ini. Contains no game code.
@@ -29,7 +35,9 @@
 #define KW_KEY_PRESSED    0xF006u /* + DirectInput key index */
 #define KW_MOUSE_PRESSED  0xF020u /* + 3 left, 4 right, 5 middle, 6 other */
 #define KW_OR             0xF002u /* + two operands */
+#define KW_AND            0xF001u /* + two operands */
 #define KW_ACTION_ON      0xF00Au /* + action pointer (a value keyword) */
+#define KW_ACTION_OFF     0xF00Bu
 #define KW_VALUE_FLAGS    0x00FF0000u
 
 /* Controls menu and options file code (cdecl). Hooked only if the first bytes match. */
@@ -41,6 +49,12 @@ static const uint8_t SIG_REBIND[] = {0x83, 0xEC, 0x0C, 0x8B, 0x44, 0x24, 0x10, 0
 static const uint8_t SIG_KEYNAME[] = {0x8B, 0x44, 0x24, 0x04, 0x8B, 0x40, 0x04, 0x66, 0x8B, 0x08, 0x66, 0x81, 0xF9, 0x06, 0xF0};
 static const uint8_t SIG_SAVE[] = {0x83, 0xEC, 0x08, 0x53, 0x56, 0xE8, 0x26, 0xF9, 0xFF, 0xFF};
 static const uint8_t SIG_LOAD[] = {0x81, 0xEC, 0x04, 0x01, 0x00, 0x00, 0x53, 0x56, 0x57, 0xE8, 0x32, 0xF8, 0xFF, 0xFF};
+/* (material, &out): asked just before the dialogue box is drawn, with the box's material [ADDR_BOX_MAT]; the HUD
+   module hooks it too (07-dialogue-research.md). Only watched here. */
+#define ADDR_BOX_QUERY 0x445AE0u
+#define ADDR_BOX_MAT   0x4ED63Cu
+static const uint8_t SIG_BOX_QUERY[] = {0x8B, 0x44, 0x24, 0x04, 0x8B, 0x48, 0x48};
+#define JUMP_HOLD_MS 150 /* a box drawn this recently counts as still open (the game draws it every frame) */
 
 /* bindable buttons: index in DIMOUSESTATE.rgbButtons, the game's button code, the name shown in the menu
    (the game's own key names are at most 9 characters). The left button is left to the menus. */
@@ -58,7 +72,7 @@ static const struct {
 #define FILE_SECTION "MouseBindings"
 static char g_file[MAX_PATH];
 
-#define STATE_MAGIC  0x43544C33u /* change when the meaning of a field changes */
+#define STATE_MAGIC  0x43544C35u /* change when the meaning of a field changes */
 #define MAX_BINDINGS 24
 
 struct binding {
@@ -80,9 +94,29 @@ struct controls_state {
     int file_pending; /* read TTQoL-controls.ini once the game's action table exists */
     uint8_t held, pressed; /* bindable buttons held at the last mouse read / newly pressed at it (bit per BUTTONS) */
     struct scroll scroll[2];
+    uint32_t jump_action, jump_kw, jump_count; /* Button_Jump and its own keyword list, while it is switched off */
+    uint32_t jump_off_kw[5][2];                /* the never-on list it has meanwhile */
 };
 static struct controls_state *S;
+/* The state slice had another layout (STATE_MAGIC changed). On a hot reload the new core starts before the old
+   one stops, and the game's actions may still use keyword lists inside this slice that the old core puts back in
+   its shutdown: so the slice is cleared only at the first call after that, not in init. Clearing it in init
+   left ScrollUp / ScrollDown on zeroed keywords, and the game stopped ("Bad keyword"). */
+static int g_reset_pending;
+
+static void state_ready(void)
+{
+    if (!g_reset_pending)
+        return;
+    g_reset_pending = 0;
+    memset(S, 0, sizeof *S);
+    S->magic = STATE_MAGIC;
+    S->size = sizeof *S;
+    S->file_pending = 1;
+}
 static int g_scroll_keys; /* ScrollWithMoveKeys */
+static int g_no_dial_jump; /* NoJumpOnDialogueClose */
+static DWORD g_box_tick;   /* when the dialogue box was last drawn; 0 = not since loading */
 
 /* ------------------------------------------------------------------ */
 /* the game's action table                                              */
@@ -249,6 +283,59 @@ static void scroll_restore(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* no jump from the key that closes a dialogue                          */
+/* ------------------------------------------------------------------ */
+
+static int action_held(const char *script_name)
+{
+    uintptr_t a = action_by_script_name(script_name);
+    return a && mem_ok(a, ACTION_STRIDE, READ_FLAGS) && *(volatile int32_t *)(a + 0x10) > 0;
+}
+
+static void jump_off(void)
+{
+    if (S->jump_action)
+        return;
+    uintptr_t a = action_by_script_name("Button_Jump"), key = action_by_script_name("Jump_Key");
+    if (!a || !key || !mem_ok(a, ACTION_STRIDE, WRITE_FLAGS))
+        return;
+    volatile uint32_t *act = (volatile uint32_t *)a;
+    if (!act[1] || !act[0])
+        return;
+    static const uint32_t codes[5] = {KW_AND, KW_ACTION_ON, 0, KW_ACTION_OFF, 0};
+    for (int i = 0; i < 5; i++) {
+        S->jump_off_kw[i][0] = codes[i] ? codes[i] : (uint32_t)key;
+        S->jump_off_kw[i][1] = codes[i] ? 0 : KW_VALUE_FLAGS;
+    }
+    S->jump_kw = act[1];
+    S->jump_count = act[0];
+    S->jump_action = (uint32_t)a;
+    /* game thread: the game is not evaluating its actions meanwhile */
+    act[1] = (uint32_t)(uintptr_t)S->jump_off_kw;
+    act[0] = 5;
+}
+
+static void jump_restore(void)
+{
+    volatile uint32_t *act = (volatile uint32_t *)(uintptr_t)S->jump_action;
+    if (act && mem_ok(S->jump_action, ACTION_STRIDE, WRITE_FLAGS) && act[1] == (uint32_t)(uintptr_t)S->jump_off_kw) {
+        act[0] = S->jump_count;
+        act[1] = S->jump_kw;
+    }
+    S->jump_action = 0;
+}
+
+/* once a frame: let Ed jump again once no box has been drawn for a moment and the jump key and button are up */
+static void jump_update(void)
+{
+    if (!S->jump_action)
+        return;
+    if (!g_no_dial_jump || (GetTickCount() - g_box_tick > JUMP_HOLD_MS && !action_held("Jump_Key") &&
+                            !action_held("Jump_Pad")))
+        jump_restore();
+}
+
+/* ------------------------------------------------------------------ */
 /* TTQoL-controls.ini                                                   */
 /* ------------------------------------------------------------------ */
 
@@ -384,6 +471,7 @@ static uint32_t rebind(uint32_t *args, game_fn_t orig)
 
 static int controls_hook(uint32_t addr, uint32_t *args, game_fn_t orig, uint32_t *ret)
 {
+    state_ready();
     switch (addr) {
     case ADDR_REBIND:
         *ret = rebind(args, orig);
@@ -402,6 +490,14 @@ static int controls_hook(uint32_t addr, uint32_t *args, game_fn_t orig, uint32_t
         save_file();
         to_mouse();
         return 1;
+    case ADDR_BOX_QUERY: {
+        int ok = 1;
+        if (g_no_dial_jump && args[0] == rd32(ADDR_BOX_MAT, &ok) && ok) {
+            g_box_tick = GetTickCount();
+            jump_off();
+        }
+        return 0; /* only watched */
+    }
     case ADDR_LOAD:
         to_keys(); /* so the game reads each action's value with the size it wrote it */
         *ret = orig(args[0], args[1], args[2], args[3]);
@@ -418,6 +514,7 @@ static int controls_hook(uint32_t addr, uint32_t *args, game_fn_t orig, uint32_t
 
 static void controls_mouse(long *mouse_state, int valid)
 {
+    state_ready();
     uint8_t held = 0;
     if (valid && mouse_state) {
         const uint8_t *btn = (const uint8_t *)mouse_state + 12; /* DIMOUSESTATE.rgbButtons */
@@ -432,19 +529,21 @@ static void controls_mouse(long *mouse_state, int valid)
     to_mouse(); /* after a reload: the previous core turned them into keys while it shut down */
     if (g_scroll_keys)
         scroll_apply();
+    jump_update();
 }
 
 static int controls_init(void *state)
 {
     S = (struct controls_state *)state;
     snprintf(g_file, sizeof g_file, "%s\\" FILE_NAME, g_host->game_dir);
-    if (S->magic != STATE_MAGIC || S->size != sizeof *S) {
-        memset(S, 0, sizeof *S);
-        S->magic = STATE_MAGIC;
-        S->size = sizeof *S;
-        S->file_pending = 1;
-    }
+    g_reset_pending = S->magic != STATE_MAGIC || S->size != sizeof *S;
     g_scroll_keys = ini_int(SECTION, "ScrollWithMoveKeys", 1);
+    g_no_dial_jump = ini_int(SECTION, "NoJumpOnDialogueClose", 1);
+    g_box_tick = GetTickCount() - JUMP_HOLD_MS - 1;
+    if (g_no_dial_jump && !game_hook(ADDR_BOX_QUERY, SIG_BOX_QUERY, sizeof SIG_BOX_QUERY, 7)) {
+        tlog("controls: the game's dialogue box code is not as expected; closing a dialogue may still jump");
+        g_no_dial_jump = 0;
+    }
     /* All four or none: a mouse binding must never reach the game's save or load code unconverted. */
     int ok = game_hook(ADDR_REBIND, SIG_REBIND, sizeof SIG_REBIND, 7) &&
              game_hook(ADDR_KEYNAME, SIG_KEYNAME, sizeof SIG_KEYNAME, 7) &&
@@ -455,15 +554,19 @@ static int controls_init(void *state)
         return 0;
     }
     tlog("controls: right and middle mouse buttons can be bound in the game's Controls menu (%u bound now); "
-         "ScrollWithMoveKeys %d", S->n, g_scroll_keys);
+         "ScrollWithMoveKeys %d, NoJumpOnDialogueClose %d", g_reset_pending ? 0u : S->n, g_scroll_keys,
+         g_no_dial_jump);
     return 1;
 }
 
 /* Hand the game plain keys while no copy of this module is running (between reloads, or Enabled=0 next). */
 static void controls_shutdown(void)
 {
+    if (g_reset_pending)
+        return; /* never started on this slice: nothing of ours is in the game */
     to_keys();
     scroll_restore();
+    jump_restore();
 }
 
 const qol_module controls_module = {

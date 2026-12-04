@@ -93,6 +93,7 @@ Each module has its own section, with `Enabled=0` to switch it off.
 |---|---|---|
 | `Enabled` | 1 | 0 switches the Controls module off (mouse-bound actions then fall back to their earlier keys) |
 | `ScrollWithMoveKeys` | 1 | 1 = the keys that move Ed forward / back also scroll the dialogue text (the arrow keys still do) |
+| `NoJumpOnDialogueClose` | 1 | 1 = the jump key or button that closes a dialogue doesn't also make Ed jump; let it go, then jump |
 
 ### `[Menu]`
 | Setting | Default | Meaning |
