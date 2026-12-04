@@ -23,6 +23,7 @@
  *
  * Runs inside TTQoL.dll (core/core.c). Settings: [HUD] in TTQoL.ini. Contains no game code.
  * Research: docs/research/06-hud-research.md.
+ * Dialogue box: docs/research/07-dialogue-research.md.
  */
 #include "module.h"
 
@@ -64,12 +65,110 @@ static const uint8_t SIG_TEXT_LETTER[] = {0x8B, 0x44, 0x24, 0x08, 0x56, 0x50, 0x
 #define MAT_TYPE  0x00u
 #define MAT_POS   0x04u
 #define MAT_LIN   0x34u
+#define CAM_CENTER_X 0x84u /* camera: screen x of the view's centre (pixels) */
+
+/* The dialogue box: a flat rectangle drawn by 0x446500(viewport attributes, left, right, top, bottom, material)
+   at the text viewport's pixel edges, read from the game's copy of that viewport's attributes (ADDR_TEXT_VP: +0
+   height, +4 width, +0x24/+0x28/+0x2C/+0x30 top/bottom/left/right in pixels). It spans 5-95 % of the screen.
+   Just before the box, the game asks 0x445AE0(box material, &out) whether to draw it; right after, it passes
+   the same edges to 0x43EFD0 for what follows. So the box is narrowed to the text by changing the left/right
+   edges after 0x445AE0 and putting them back at 0x43EFD0. The text is the glyphs drawn into ADDR_TEXT_VP. */
+#define ADDR_TEXT_VP     0x8C03ACu
+#define ADDR_BOX_MAT     0x4ED63Cu /* -> the box's material */
+#define ADDR_BOX_QUERY   0x445AE0u
+static const uint8_t SIG_BOX_QUERY[] = {0x8B, 0x44, 0x24, 0x04, 0x8B, 0x48, 0x48};
+#define ADDR_BOX_EDGES   0x43EFD0u
+static const uint8_t SIG_BOX_EDGES[] = {0x8B, 0x44, 0x24, 0x10, 0x8B, 0x4C, 0x24, 0x0C};
+#define VP_HEIGHT 0x00u
+#define VP_WIDTH  0x04u
+#define VP_TOP    0x24u
+#define VP_BOTTOM 0x28u
+#define VP_LEFT   0x2Cu
+#define VP_RIGHT  0x30u
 
 static struct {
     double center_zone; /* objects whose 4:3 position is within this fraction of the half-width stay put */
     double inset;       /* moved objects stop this fraction of the screen width short of the full move */
+    int fit_box;        /* narrow the dialogue box to its text */
+    double box_pad;     /* space each side of the text, as a fraction of the box's height */
     int log;
 } cfg;
+
+/* dialogue text seen since the box was last drawn (pixels), and the box edges while narrowed */
+static double g_text_min, g_text_max;
+static int g_text_n;
+static int g_box_narrowed;
+static int32_t g_box_left, g_box_right, g_box_new_left, g_box_new_right;
+static int g_box_logged;
+
+/* Screen x (pixels) of the object being sent to viewport attributes `attr`; 0 = can't tell. */
+static int object_screen_x(uintptr_t attr, double *px)
+{
+    int ok = 1;
+    uintptr_t ctx = rd32(attr + VP_CONTEXT, &ok);
+    uintptr_t cam = rd32(ctx + CTX_CAMERA, &ok);
+    uintptr_t m = rd32(ADDR_CUR_MATRIX, &ok);
+    if (!ok || !cam || !mem_ok(cam, 0x90, READ_FLAGS) || !mem_ok(m, 0x58, READ_FLAGS))
+        return 0;
+    uintptr_t cm = cam + CAM_MATRIX;
+    if (!(*(volatile uint32_t *)(cm + MAT_TYPE) & 0x80) || !(*(volatile uint32_t *)(m + MAT_TYPE) & 0x70))
+        return 0;
+    float fx = rdf(cam + CAM_FOV_X);
+    int32_t w = *(volatile int32_t *)(attr + VP_WIDTH);
+    if (!(fx > 0.1f && fx < 3.1f) || w <= 0)
+        return 0;
+    const volatile float *t = (const volatile float *)(m + MAT_POS);
+    const volatile float *L = (const volatile float *)(cm + MAT_LIN);
+    const volatile float *T = (const volatile float *)(cm + MAT_POS);
+    double x = T[0] + L[0] * t[0] + L[3] * t[1] + L[6] * t[2];
+    double z = T[2] + L[2] * t[0] + L[5] * t[1] + L[8] * t[2];
+    if (!(z > 0.01))
+        return 0;
+    *px = rdf(cam + CAM_CENTER_X) + x / z * (w * 0.5) / tan(fx * 0.5);
+    return 1;
+}
+
+static void box_restore(void)
+{
+    if (!g_box_narrowed)
+        return;
+    *(volatile int32_t *)(ADDR_TEXT_VP + VP_LEFT) = g_box_left;
+    *(volatile int32_t *)(ADDR_TEXT_VP + VP_RIGHT) = g_box_right;
+    g_box_narrowed = 0;
+}
+
+/* The game is about to draw the dialogue box (if *out comes back non-zero): fit its edges to the text. */
+static void box_fit(uint32_t *out)
+{
+    box_restore();
+    int n = g_text_n;
+    double lo = g_text_min, hi = g_text_max;
+    g_text_n = 0;
+    if (!n || !mem_ok((uintptr_t)out, 4, READ_FLAGS) || !*out)
+        return;
+    volatile int32_t *vp = (volatile int32_t *)ADDR_TEXT_VP;
+    int32_t left = vp[VP_LEFT / 4], right = vp[VP_RIGHT / 4];
+    int32_t h = vp[VP_BOTTOM / 4] - vp[VP_TOP / 4];
+    double pad = cfg.box_pad * (h > 0 ? h : 0);
+    int32_t nl = (int32_t)floor(lo - pad), nr = (int32_t)ceil(hi + pad);
+    if (nl < left)
+        nl = left;
+    if (nr > right)
+        nr = right;
+    if (nr - nl < 8 || (nl == left && nr == right))
+        return;
+    g_box_left = left;
+    g_box_right = right;
+    g_box_new_left = nl;
+    g_box_new_right = nr;
+    vp[VP_LEFT / 4] = nl;
+    vp[VP_RIGHT / 4] = nr;
+    g_box_narrowed = 1;
+    if (g_box_logged < 3) { /* the first few per load, to confirm it works */
+        g_box_logged++;
+        tlog("hud: dialogue box %d..%d -> %d..%d (text %.0f..%.0f, %d glyphs)", left, right, nl, nr, lo, hi, n);
+    }
+}
 
 /* rows of HUD objects (same depth, same screen height); a pause of FRAME_GAP_MS between objects = new frame */
 #define MAX_ROWS     96
@@ -202,8 +301,34 @@ static int hud_hook(uint32_t addr, uint32_t *args, game_fn_t orig, uint32_t *ret
         g_in_text--;
         return 1;
     }
+    if (addr == ADDR_BOX_QUERY) {
+        int okm = 1;
+        if (!cfg.fit_box || args[0] != rd32(ADDR_BOX_MAT, &okm) || !okm)
+            return 0;
+        *ret = orig(args[0], args[1], args[2], args[3]);
+        box_fit((uint32_t *)args[1]);
+        return 1;
+    }
+    if (addr == ADDR_BOX_EDGES) {
+        if (g_box_narrowed && (int32_t)args[0] == g_box_new_left && (int32_t)args[1] == g_box_new_right) {
+            args[0] = (uint32_t)g_box_left;
+            args[1] = (uint32_t)g_box_right;
+        }
+        box_restore();
+        return 0;
+    }
     if (addr != ADDR_SEND_OBJECT)
         return 0;
+    if (cfg.fit_box && args[0] == ADDR_TEXT_VP) { /* a glyph of the dialogue text */
+        double px;
+        if (object_screen_x(ADDR_TEXT_VP, &px)) {
+            if (!g_text_n || px < g_text_min)
+                g_text_min = px;
+            if (!g_text_n || px > g_text_max)
+                g_text_max = px;
+            g_text_n++;
+        }
+    }
     int ok = 1;
     if (rd32(ADDR_FRAME_FN, &ok) != FRAME_GAMEPLAY || !ok)
         return 0;
@@ -348,6 +473,13 @@ static int hud_init(void *state)
     if (cfg.inset < 0)
         cfg.inset = 0;
     cfg.log = ini_int(SECTION, "LogObjects", 0);
+    cfg.fit_box = ini_int(SECTION, "FitDialogueBox", 1);
+    cfg.box_pad = ini_double(SECTION, "DialogueBoxPadding", 25.0) / 100.0;
+    if (cfg.box_pad < 0)
+        cfg.box_pad = 0;
+    g_text_n = 0;
+    g_box_narrowed = 0;
+    g_box_logged = 0;
     g_logged = 0;
     g_frames = 0;
     g_in_text = 0;
@@ -359,7 +491,13 @@ static int hud_init(void *state)
     }
     if (!game_hook(ADDR_TEXT_LETTER, SIG_TEXT_LETTER, sizeof SIG_TEXT_LETTER, 6))
         tlog("hud: the game's letter drawing code is not as expected; menu text past the middle may move");
-    tlog("hud: CenterZone %.2f, EdgeInset %.1f%%, LogObjects %d", cfg.center_zone, cfg.inset * 100.0, cfg.log);
+    if (cfg.fit_box && !(game_hook(ADDR_BOX_QUERY, SIG_BOX_QUERY, sizeof SIG_BOX_QUERY, 7) &&
+                         game_hook(ADDR_BOX_EDGES, SIG_BOX_EDGES, sizeof SIG_BOX_EDGES, 8))) {
+        tlog("hud: the game's dialogue box code is not as expected; box left full width");
+        cfg.fit_box = 0;
+    }
+    tlog("hud: CenterZone %.2f, EdgeInset %.1f%%, FitDialogueBox %d, DialogueBoxPadding %.0f%%, LogObjects %d",
+         cfg.center_zone, cfg.inset * 100.0, cfg.fit_box, cfg.box_pad * 100.0, cfg.log);
     return 1;
 }
 

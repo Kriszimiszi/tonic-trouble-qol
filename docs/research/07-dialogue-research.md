@@ -1,0 +1,34 @@
+# Dialogue box research (box width, scrolling)
+
+Findings behind two small features: the HUD module narrows the dialogue box to its text (`modules/hud/hud.c`, `FitDialogueBox`), and the Controls module lets the movement keys scroll the dialogue (`modules/controls/controls.c`, `ScrollWithMoveKeys`). English retail exe with Tonic Trouble Fix 1.0.0, measured at 1920×1080.
+
+## The text viewport
+- Viewport 2 (word `0x8C03A8`) is the dialogue strip: 75–95 % of the screen height, 5–95 % of its width.
+- The game keeps a copy of its attributes at `0x8C03AC`, refreshed every frame by `0x43DDD0(device, viewport, 0x8C03AC, &out)`. Layout as in the HUD research (`06-hud-research.md`):
+  - `+0x00` height and `+0x04` width (pixels): 218 × 1730 here.
+  - `+0x24` / `+0x28` / `+0x2C` / `+0x30`: top / bottom / left / right in pixels (809 / 1026 / 95 / 1824), so the globals `0x8C03D0..0x8C03DC`.
+  - `+0x34..+0x40`: the same edges in percent (75 / 95 / 5 / 95).
+  - `+0x50` → context; context `+0x2264` → the viewport's camera.
+- `0x4CD8B0(device, viewport, attributes)` points the text module at a viewport: it stores the attributes pointer in `[0x51C8E4]`. During dialogue that is `0x8C03AC`, so the letter routine `0x4CEDA0` sends every dialogue glyph to `0x4460C0` with `0x8C03AC` as its first argument. That is how the mod tells dialogue glyphs apart.
+- **The viewport's camera:** horizontal field of view at `+0x64` (1.786 rad, the same as the full screen), vertical at `+0x68` (0.311 rad), screen centre at `+0x84` / `+0x88` (960 / 918 pixels). The projection scale is half the viewport's width over tan(h/2), about 697 pixels per unit here, so a glyph's screen x = centre x + x / z · (width / 2) / tan(h / 2) in camera space.
+
+## Drawing the box
+The box is drawn in `0x418590` (no arguments; called from `0x429013`; runs while `[0x4ED634]` is set):
+1. `0x43EFD0(left, right, top, bottom)` with the pixel edges `[0x8C03D8]`, `[0x8C03DC]`, `[0x8C03D0]`, `[0x8C03D4]`.
+2. `0x43DDD0` refreshes the copy at `0x8C03AC`; `0x4CD8B0` points the text module at it.
+3. `0x445AE0(material, &out)` with the box's material `[0x4ED63C]`. It only copies material `+0x48` to `out`. The box is drawn only when `out` is non-zero.
+4. `0x446500(attributes, left, right, top, bottom, material)`: a flat rectangle with float pixel edges, read straight from the globals `0x8C03D8..0x8C03D4`. It takes **six** arguments, so it can't go through the loader's four-argument detours.
+5. `0x43EFD0` again with the same globals, then the text itself in `0x419090`.
+
+A second routine around `0x418F55` (word-wrapped text; `^` marks line breaks) draws the same kind of box into viewport 1 (`0x8BE0D0`) with the same globals, also after `0x445AE0([0x4ED63C], &out)` and followed by `0x43EFD0`. It hasn't been seen running yet.
+
+**What the mod does:** after `0x445AE0` returns for the box's material, it sets the left and right globals to the dialogue glyphs' extent from the previous frame plus `DialogueBoxPadding`, never wider than the game's edges. At the next `0x43EFD0` it puts the game's edges back (and passes them on in place of the narrowed ones), so nothing after the box sees the change. Glyphs are counted between one box and the next. With no glyphs seen, the box is left as the game draws it.
+
+## Scrolling
+- The dialogue scrolls through two input actions (table described in `02-camera-memory-map.md` section 8), neither shown in the Controls menu nor saved in `Current.cfg`:
+  - `ScrollUp` = Or(KeyPressed 208 (down arrow), JoyOrPadPressed 0 1);
+  - `ScrollDown` = Or(KeyPressed 200 (up arrow), JoyOrPadPressed 0 0).
+  - The names are the other way round from the arrow keys.
+- `EndDial` (closing the dialogue) already follows the jump, action and shoot actions, keyboard and pad.
+- **ActionOn keyword:** `{0xF00A, 0}` then `{action pointer, 0x00FF0000}`. An action can refer to one earlier in the table: it is evaluated in table order, and `Up_Key` / `Down_Key` (entries 2 and 3) come long before the scroll actions (117 and 118).
+- **What the mod does:** gives each scroll action a keyword list of its own, Or(the game's own keywords, ActionOn `Down_Key` / `Up_Key`), kept in the Controls module's state slice so it survives a hot reload. It points the action's `+4` at that list and sets the count at `+0`, from the mouse read (game thread). On shutdown it puts the game's pointer and count back. Because it uses the movement actions, rebinding forward / back in the Controls menu also moves scrolling.

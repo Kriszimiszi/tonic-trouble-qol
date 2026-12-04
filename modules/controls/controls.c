@@ -13,6 +13,12 @@
  *    bindings themselves are kept next to it in TTQoL-controls.ini, written whenever the game saves.
  * No input is changed: the game reads the mouse itself.
  *
+ * It also lets the movement keys scroll the dialogue text: the game's ScrollUp / ScrollDown actions only know the
+ * arrow keys and the pad. Each gets a keyword list of its own, Or(its own keywords, ActionOn Down_Key / Up_Key), so
+ * whatever key moves Ed forward / back also scrolls. The lists live in this module's state slice (it survives a
+ * reload), and the game's own lists are put back when the module stops.
+ * Research: docs/research/03-controls-research.md, 07-dialogue-research.md.
+ *
  * Runs inside TTQoL.dll (core/core.c). Settings: [Controls] in TTQoL.ini. Contains no game code.
  */
 #include "module.h"
@@ -22,6 +28,9 @@
 /* The game's input actions: see ADDR_ACTION_TABLE in module.h. */
 #define KW_KEY_PRESSED    0xF006u /* + DirectInput key index */
 #define KW_MOUSE_PRESSED  0xF020u /* + 3 left, 4 right, 5 middle, 6 other */
+#define KW_OR             0xF002u /* + two operands */
+#define KW_ACTION_ON      0xF00Au /* + action pointer (a value keyword) */
+#define KW_VALUE_FLAGS    0x00FF0000u
 
 /* Controls menu and options file code (cdecl). Hooked only if the first bytes match. */
 #define ADDR_REBIND  0x44A240u /* (action, mode): bind the key pressed this frame; 1 = done. mode 1 = swap clashes */
@@ -49,7 +58,7 @@ static const struct {
 #define FILE_SECTION "MouseBindings"
 static char g_file[MAX_PATH];
 
-#define STATE_MAGIC  0x43544C32u /* change when the meaning of a field changes */
+#define STATE_MAGIC  0x43544C33u /* change when the meaning of a field changes */
 #define MAX_BINDINGS 24
 
 struct binding {
@@ -57,14 +66,23 @@ struct binding {
     uint16_t fallback; /* the key it had before: what Current.cfg gets */
     uint16_t button;   /* the game's button code */
 };
+/* a scroll action with the movement key added: Or(its own keywords, ActionOn key) */
+#define MAX_SCROLL_KW 24
+struct scroll {
+    uint32_t action;     /* the scroll action, while its list is ours */
+    uint32_t orig_kw, orig_count;
+    uint32_t kw[MAX_SCROLL_KW][2];
+};
 struct controls_state {
     uint32_t magic, size;
     struct binding b[MAX_BINDINGS];
     uint32_t n;
     int file_pending; /* read TTQoL-controls.ini once the game's action table exists */
     uint8_t held, pressed; /* bindable buttons held at the last mouse read / newly pressed at it (bit per BUTTONS) */
+    struct scroll scroll[2];
 };
 static struct controls_state *S;
+static int g_scroll_keys; /* ScrollWithMoveKeys */
 
 /* ------------------------------------------------------------------ */
 /* the game's action table                                              */
@@ -102,6 +120,25 @@ static uintptr_t action_by_name(const char *name)
         const char *s = config_name(t + i * ACTION_STRIDE);
         if (s && lstrcmpiA(s, name) == 0)
             return t + i * ACTION_STRIDE;
+    }
+    return 0;
+}
+
+/* by its script name (+8), for actions the Controls menu doesn't list */
+static uintptr_t action_by_script_name(const char *name)
+{
+    int ok = 1;
+    uint32_t n = (uint32_t)rd32(ADDR_ACTION_COUNT, &ok);
+    uintptr_t t = rd32(ADDR_ACTION_TABLE, &ok);
+    if (!ok || !t || n > 4096)
+        return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uintptr_t a = t + i * ACTION_STRIDE;
+        uintptr_t s = rd32(a + 8, &ok);
+        if (!ok)
+            return 0;
+        if (s && mem_ok(s, 16, READ_FLAGS) && lstrcmpiA((const char *)s, name) == 0)
+            return a;
     }
     return 0;
 }
@@ -151,6 +188,63 @@ static void to_mouse(void)
             tlog("controls: mouse binding of action %08lX dropped (changed by the game)", (unsigned long)S->b[i].action);
             drop(i--);
         }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* scrolling the dialogue with the movement keys                        */
+/* ------------------------------------------------------------------ */
+
+static const struct {
+    const char *action, *key;
+} SCROLL[2] = {
+    {"ScrollUp", "Down_Key"}, /* the game's ScrollUp is the down arrow, ScrollDown the up arrow */
+    {"ScrollDown", "Up_Key"},
+};
+
+/* Give each scroll action our list (again, if the game rebuilt its actions). Once a frame. */
+static void scroll_apply(void)
+{
+    for (int i = 0; i < 2; i++) {
+        struct scroll *sc = &S->scroll[i];
+        if (sc->action && mem_ok(sc->action, ACTION_STRIDE, READ_FLAGS) &&
+            ((volatile uint32_t *)(uintptr_t)sc->action)[1] == (uint32_t)(uintptr_t)sc->kw)
+            continue; /* still ours */
+        uintptr_t a = action_by_script_name(SCROLL[i].action), key = action_by_script_name(SCROLL[i].key);
+        if (!a || !key || !mem_ok(a, ACTION_STRIDE, WRITE_FLAGS))
+            continue;
+        volatile uint32_t *act = (volatile uint32_t *)a;
+        uint32_t n = act[0];
+        uintptr_t kw = act[1];
+        if (n < 1 || n + 3 > MAX_SCROLL_KW || !mem_ok(kw, n * 8, READ_FLAGS))
+            continue;
+        sc->kw[0][0] = KW_OR;
+        sc->kw[0][1] = 0;
+        memcpy(sc->kw[1], (const void *)kw, n * 8);
+        sc->kw[n + 1][0] = KW_ACTION_ON;
+        sc->kw[n + 1][1] = 0;
+        sc->kw[n + 2][0] = (uint32_t)key;
+        sc->kw[n + 2][1] = KW_VALUE_FLAGS;
+        sc->action = (uint32_t)a;
+        sc->orig_kw = (uint32_t)kw;
+        sc->orig_count = n;
+        /* game thread (the mouse read): the game is not evaluating its actions meanwhile */
+        act[1] = (uint32_t)(uintptr_t)sc->kw;
+        act[0] = n + 3;
+        tlog("controls: %s also follows %s", SCROLL[i].action, SCROLL[i].key);
+    }
+}
+
+static void scroll_restore(void)
+{
+    for (int i = 0; i < 2; i++) {
+        struct scroll *sc = &S->scroll[i];
+        volatile uint32_t *act = (volatile uint32_t *)(uintptr_t)sc->action;
+        if (act && mem_ok(sc->action, ACTION_STRIDE, WRITE_FLAGS) && act[1] == (uint32_t)(uintptr_t)sc->kw) {
+            act[0] = sc->orig_count;
+            act[1] = sc->orig_kw;
+        }
+        sc->action = 0;
     }
 }
 
@@ -336,6 +430,8 @@ static void controls_mouse(long *mouse_state, int valid)
     if (S->file_pending && apply_file())
         S->file_pending = 0;
     to_mouse(); /* after a reload: the previous core turned them into keys while it shut down */
+    if (g_scroll_keys)
+        scroll_apply();
 }
 
 static int controls_init(void *state)
@@ -348,6 +444,7 @@ static int controls_init(void *state)
         S->size = sizeof *S;
         S->file_pending = 1;
     }
+    g_scroll_keys = ini_int(SECTION, "ScrollWithMoveKeys", 1);
     /* All four or none: a mouse binding must never reach the game's save or load code unconverted. */
     int ok = game_hook(ADDR_REBIND, SIG_REBIND, sizeof SIG_REBIND, 7) &&
              game_hook(ADDR_KEYNAME, SIG_KEYNAME, sizeof SIG_KEYNAME, 7) &&
@@ -357,12 +454,17 @@ static int controls_init(void *state)
         tlog("controls: the game's Controls menu code is not as expected; mouse buttons can't be bound");
         return 0;
     }
-    tlog("controls: right and middle mouse buttons can be bound in the game's Controls menu (%u bound now)", S->n);
+    tlog("controls: right and middle mouse buttons can be bound in the game's Controls menu (%u bound now); "
+         "ScrollWithMoveKeys %d", S->n, g_scroll_keys);
     return 1;
 }
 
 /* Hand the game plain keys while no copy of this module is running (between reloads, or Enabled=0 next). */
-static void controls_shutdown(void) { to_keys(); }
+static void controls_shutdown(void)
+{
+    to_keys();
+    scroll_restore();
+}
 
 const qol_module controls_module = {
     "Controls", sizeof(struct controls_state), controls_init, controls_shutdown, controls_mouse, NULL, controls_hook,

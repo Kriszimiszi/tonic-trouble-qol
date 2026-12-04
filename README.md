@@ -19,12 +19,13 @@ Supported: the English retail PC version (`TonicTrouble.exe` SHA256 `37631F2F…
 - **Mouse buttons in the Controls menu:** the right and middle mouse buttons can be bound to the game's actions in its own Controls menu, like keys: choose an action, then click (for example right click for Look). The menu shows them as `R Mouse` / `M Mouse`; pressing a key there later puts the action back on a key.
 - The game's input engine reads the mouse button itself; the mod only lets its menu, its key names and its options file handle it.
 - **Saving:** `Current.cfg` keeps the key each mouse-bound action had before, so it stays valid without the mod. The mouse bindings are kept in `TTQoL-controls.ini` in the game folder, written whenever the game saves its controls.
+- **Scroll dialogue with the movement keys:** the keys that move Ed forward and back also scroll the dialogue text, not only the arrow keys.
 
 ### Menu (`[Menu]`)
 - **Scroll arrows on the Load Save screen:** the save's name is shown as `( NAME )`, with yellow, wobbling arrows and the name standing still, so it's clear that Left and Right switch between saves. (The menu font has no `<`; its `(` and `)` look like arrows.) Only the text on screen changes; the saves and their names are untouched.
 
 ### HUD (`[HUD]`)
-On a screen wider than 4:3, Tonic Trouble Fix widens the view, but the HUD keeps its 4:3 places and sits pulled in from the sides. This module moves each HUD object out by the width the screen gained, so it keeps its distance from its own edge at any resolution. Sizes don't change, and at 4:3 nothing moves. Menus, dialogue boxes and other text that spans the middle of the screen are left as they are.
+On a screen wider than 4:3, Tonic Trouble Fix widens the view, but the HUD keeps its 4:3 places and sits pulled in from the sides. This module moves each HUD object out by the width the screen gained, so it keeps its distance from its own edge at any resolution. Sizes don't change, and at 4:3 nothing moves. Menus, dialogue text and other text that spans the middle of the screen are left as they are. The dialogue box is narrowed to the width of its text.
 
 ## Install
 Copy `build\winmm.dll`, `build\TTQoL.dll` and `TTQoL.ini` into the game folder (for example `C:\Ubisoft\Ed`), then start the game. No game files are changed.
@@ -87,6 +88,7 @@ Each module has its own section, with `Enabled=0` to switch it off.
 | Setting | Default | Meaning |
 |---|---|---|
 | `Enabled` | 1 | 0 switches the Controls module off (mouse-bound actions then fall back to their earlier keys) |
+| `ScrollWithMoveKeys` | 1 | 1 = the keys that move Ed forward / back also scroll the dialogue text (the arrow keys still do) |
 
 ### `[Menu]`
 | Setting | Default | Meaning |
@@ -100,6 +102,8 @@ Each module has its own section, with `Enabled=0` to switch it off.
 | `Enabled` | 1 | 0 switches the HUD module off (the HUD as the game draws it) |
 | `CenterZone` | 0.35 | HUD objects this close to the middle (fraction of the half-width, in the 4:3 layout) are not moved |
 | `EdgeInset` | 2 | Pulls the moved HUD back in from the screen's edges, in percent of the screen width. 0 = all the way out (the 4:3 distance from the edge); it never goes further in than the game's own place |
+| `FitDialogueBox` | 1 | 1 = the dialogue box is only as wide as its text. 0 = the game's box, 90 % of the screen width |
+| `DialogueBoxPadding` | 25 | Space between the dialogue text and the box's sides, in percent of the box's height |
 | `LogObjects` | 0 | Research aid: 1 = a moment after loading, log every HUD object of one frame and how far it is moved |
 
 ## How it works
@@ -121,7 +125,7 @@ Each module has its own section, with `Enabled=0` to switch it off.
 | `modules\controls\` | The Controls module (mouse buttons in the game's Controls menu) |
 | `modules\hud\` | The HUD module (HUD in the screen's corners on wide screens) |
 | `tests\` | `core_test.c` loads the core twice, as a hot reload does, and checks that module state carries over, that a mismatched interface is refused, the Controls module's binding, menu name and save conversion on a fake action, and that it takes a binding back from `TTQoL-controls.ini` after losing its state. `proxy_test.c` checks that the proxy passes winmm calls through |
-| `docs\research\` | Research notes: the camera research brief, the memory map and the controls research |
+| `docs\research\` | Research notes: the camera research brief, the memory map, and the controls, Look mode, Load Save menu, HUD and dialogue research |
 | `TTQoL.ini` | Settings template |
 
 ## Build
