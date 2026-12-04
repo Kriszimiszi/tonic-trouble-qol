@@ -13,6 +13,7 @@ const core_host *g_host;
 
 static const qol_module *const g_modules[] = {
     &camera_module,
+    &controls_module,
 };
 #define MODULE_COUNT (sizeof g_modules / sizeof g_modules[0])
 static int g_running[MODULE_COUNT];
@@ -20,6 +21,11 @@ static int g_running[MODULE_COUNT];
 int ini_int(const char *section, const char *key, int def)
 {
     return GetPrivateProfileIntA(section, key, def, g_host->ini_path);
+}
+
+int game_hook(uint32_t addr, const uint8_t *sig, uint32_t sig_len, uint32_t steal_len)
+{
+    return g_host->hook_function && g_host->hook_function(addr, sig, sig_len, steal_len);
 }
 
 double ini_double(const char *section, const char *key, double def)
@@ -73,6 +79,15 @@ __declspec(dllexport) void __cdecl core_mouse(long *mouse_state, int valid)
     for (size_t i = 0; i < MODULE_COUNT; i++)
         if (g_running[i] && g_modules[i]->mouse)
             g_modules[i]->mouse(mouse_state, valid);
+}
+
+__declspec(dllexport) uint32_t __cdecl core_hook(uint32_t addr, uint32_t *args, game_fn_t orig)
+{
+    uint32_t r;
+    for (size_t i = 0; i < MODULE_COUNT; i++)
+        if (g_running[i] && g_modules[i]->hook && g_modules[i]->hook(addr, args, orig, &r))
+            return r;
+    return orig(args[0], args[1], args[2], args[3]); /* no running module wants it: the game's own code */
 }
 
 __declspec(dllexport) void __cdecl core_view(uint8_t *view)

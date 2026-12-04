@@ -36,9 +36,9 @@ A modular quality-of-life mod for the 1999 PC game Tonic Trouble (English retail
   - `dis.py` disassembles the live process: the exe on disk is encrypted. It needs a Python environment with `capstone`.
 
 ## Architecture in one breath
-- **The loader** (`winmm.dll` proxy) waits for the game to unpack, checks signatures, and hooks two things: DirectInput mouse `GetDeviceState`, and the view copy at `0x442130`. It owns hot reload and a 4 KB state block.
+- **The loader** (`winmm.dll` proxy) waits for the game to unpack, checks signatures, and hooks DirectInput mouse `GetDeviceState` and the view copy at `0x442130`, and detours any game function the core asks for (`hook_function` → the core's `core_hook`; signature-checked, permanent for the session, so new detours need no loader change). It owns hot reload and a 4 KB state block.
 - **The core** (`core/core.c`) gives each module in `g_modules` its own slice of that block and fans the hook events out to every running module.
-- **A module** implements `qol_module` (`core/module.h`) and reads its own `[Section]` of `TTQoL.ini` through `ini_int` / `ini_double`.
+- **A module** implements `qol_module` (`core/module.h`) and reads its own `[Section]` of `TTQoL.ini` through `ini_int` / `ini_double`. It detours game functions from `init` with `game_hook` and handles them in its `hook`.
 - **Rules:**
   - Change a module's state struct → change its `STATE_MAGIC`.
   - Change `include/core_api.h` → bump `CORE_API_VERSION`.
@@ -57,4 +57,5 @@ A modular quality-of-life mod for the 1999 PC game Tonic Trouble (English retail
   - it only moves slowly back out after being placed close;
   - it misses walls it starts behind.
 - **`0x43C070(out, superobject, matrix_from, matrix_to)`** sweeps an object's collision sphere. It returns 1 on a hit, with out+8 = the fraction along the sweep. The camera module calls it once a frame.
+- **Input actions** (Controls module; memory map section 8): table `[0x93EDEC]`, count `[0x93EDE8]`, 0x1C bytes each. A one-key action is the keyword pair `{0xF006 KeyPressed, DIK}`; `{0xF020 MousePressed, 3/4/5}` is the same size. The Controls menu (`0x44A240`), key names (`0x44A470`) and `Current.cfg` save/load (`0x44A790` / `0x44A8D0`) only know keys and pads.
 - **Finding which code writes an address:** use `TraceCameraWrites` in `modules/camera/camera.c` (hardware write breakpoints through debug registers), then disassemble around the logged addresses in the live process (`dis.py`, see above).

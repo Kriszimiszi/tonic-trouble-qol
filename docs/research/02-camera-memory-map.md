@@ -61,6 +61,7 @@ Sets 1 and 3 update during play; sets 0 and 2 stayed constant. All values are 32
 - **Look = Num0**. Hold it for a first-person view from Ed's head. The arrow keys then turn Ed himself.
 - Other camera input actions in memory: `BT_Camera_Repositionne` (reset behind Ed), `BT_Camera_SwitchMode`, `BT_Camera_SpeedUp`, `BT_Camera_LookUp/Down/Left/Right`, `BT_Camera_Num1..6`.
 - The game has **no built-in camera tilt (pitch) control** outside Look mode.
+- **How input is read** (2026-12-04): every device goes through `GetDeviceState` on the device table at `0x5117E4` (stride 0x254; `+0` first interface, `+4` second, `+8` nonzero = use the second). There are no `GetDeviceData` (buffered) calls. Mouse: 16-byte `DIMOUSESTATE` at `0x478F12`. Keyboard: the 256-byte key array (DIK index, 0x80 = held) at `0x4798B7` / `0x4798CB`. Joysticks: 0x50 bytes at `0x47A14D` / `0x47A162`. Seen live: entries 0-3 use one vtable (second interface), entries 4 (mouse) and 5 share another. Key bindings are not applied there but in the input actions (section 8).
 
 ## 5. What this means for task 3 (mouse-look DLL)
 
@@ -101,6 +102,17 @@ Method: small Python scripts (not in the repo) that wrote a field at 100 Hz, wro
   - Its collision report sits in a global at `0x50F0C0`: `0x4602B0` resets it and `0x460360` reads it.
   - The mod checks the routine's first 11 bytes, then calls it once a frame with the camera superobject, from the look point out to the wanted camera position (`CameraCollision`). Verified hitting level walls, not Ed.
 - **How it was found:** `TraceCameraWrites=1` puts hardware write breakpoints (DR0–2, on the game thread, with a vectored handler) on the camera position fields for 3 s. It logged the writing instructions and their return addresses. The exe on disk is encrypted, so the code around those addresses was disassembled from the live process.
+
+## 8. Input actions and the Controls menu (2026-12-04, for the Controls module)
+
+- **Action table:** `[0x93EDEC]`, `[0x93EDE8]` entries (163 here), 0x1C bytes each: `+0` keyword count, `+4` → keywords, `+8` script name, `+0xC` name in `Current.cfg` (only for actions the Controls menu can change, e.g. `Camera_Key`), `+0x10` state (frames held, negative = frames released), `+0x14` analog value.
+- **Keywords:** 8 bytes each (a 16-bit code or value, then flags: 0 for codes, `0x00FF0000` for values), in prefix order. Codes, from the name table at `0x4E0260..0x4E044C`: `F001` And, `F002` Or, `F004` KeyJustPressed, `F006` KeyPressed (+ DIK), `F00A` / `F00B` action on / off (+ action pointer), `F00E` pad direction, `F010` joystick axis, `F01A` JoyOrPadPressed (+ pad, button), `F01C` / `F01D` mouse axis, `F01E` / `F01F` / `F020` MouseJustPressed / JustReleased / Pressed (+ button: 3 left, 4 right, 5 middle, 6 other), `F021..F024` cheat sequences.
+- **Look:** `BT_Camera_Look` = And(not ?, Or(`Camera_Key`, `Camera_Pad`)). `CameraAction` = Or(`Camera_Key`, `Camera_Pad`, Num0) blocks jumping while looking. So rebinding `Camera_Key` moves Look.
+- **One-key actions** the menu changes are `{F006, DIK}` or `{F01A, pad, button}`. The game's own menu actions use `{F020, 3/4}` (`MenuLeftMouseButton` / `MenuRightMouseButton`), the same size as a key, and the input engine evaluates it everywhere.
+- **Controls menu code** (all cdecl):
+  - `0x44A240(action, mode)`: called once a frame while the menu waits for a key. Handles only `F006` (scans the bindable keys at `0x4DFCE4` for one just pressed) and `F01A`; writes only the value word. `mode` 1 (the menu's) swaps a clash: the other action gets the old key (clash search `0x44A1D0`). Returns 1 when bound. Called from `0x413106`.
+  - `0x44A470(action)`: the key's name for the menu (12-byte records `{code, name, name}` at `[0x93F20C]`); anything but `F006` / `F01A` returns garbage. The menu copies the text (`0x4CE9E0`, a strcpy).
+  - `0x44A790(file)` / `0x44A8D0(file)`: write / read `Current.cfg` (encrypted on disk): per action its name, then 2 bytes for `F006`, 4 for `F01A`, nothing otherwise. The reader uses the action's keyword type at load time, so any other type would shift every later value.
 
 ## Open questions (to settle during task 3 testing)
 

@@ -13,6 +13,9 @@ extern const core_host *g_host;
 #define tlog(...) g_host->log(__VA_ARGS__)
 int ini_int(const char *section, const char *key, int def);        /* from TTQoL.ini */
 double ini_double(const char *section, const char *key, double def);
+/* Detour a game function for the rest of the session (see hook_function in core_api.h); calls to it then
+   reach every running module's hook. Call from init. 1 = hooked. */
+int game_hook(uint32_t addr, const uint8_t *sig, uint32_t sig_len, uint32_t steal_len);
 
 /* ---- a module ---- */
 typedef struct qol_module {
@@ -24,9 +27,14 @@ typedef struct qol_module {
     void (*shutdown)(void);                      /* before this copy of the core is unloaded */
     void (*mouse)(long *mouse_state, int valid); /* once per game mouse read (game thread); may be NULL */
     void (*view)(uint8_t *view);                 /* gameplay view block, just copied by the game; may be NULL */
+    /* A game function hooked with game_hook was called (game thread). Return 1 if this module handled it
+       (with *ret = the function's return value; call orig to run the game's own code), 0 to pass it on.
+       may be NULL */
+    int (*hook)(uint32_t addr, uint32_t *args, game_fn_t orig, uint32_t *ret);
 } qol_module;
 
 /* All modules, in call order. A module is skipped when its section has Enabled=0. */
 extern const qol_module camera_module;
+extern const qol_module controls_module;
 
 #endif

@@ -1039,5 +1039,5 @@ static void camera_mouse(long *mouse_state, int valid)
 static void camera_view(uint8_t *view) { apply_tilt(view); }
 
 const qol_module camera_module = {
-    "Camera", sizeof(struct camera_state), camera_init, camera_shutdown, camera_mouse, camera_view,
+    "Camera", sizeof(struct camera_state), camera_init, camera_shutdown, camera_mouse, camera_view, NULL,
 };

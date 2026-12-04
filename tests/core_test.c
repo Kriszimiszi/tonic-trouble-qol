@@ -25,6 +25,37 @@ static void test_log(const char *fmt, ...)
 
 static unsigned char g_state[CORE_STATE_BYTES];
 
+/* the game addresses the Controls module hooks */
+#define ADDR_REBIND  0x44A240u
+#define ADDR_KEYNAME 0x44A470u
+#define ADDR_SAVE    0x44A790u
+
+/* outside the game nothing is really hooked; the test calls core_hook itself */
+static int test_hook_function(uint32_t addr, const uint8_t *sig, uint32_t sig_len, uint32_t steal_len)
+{
+    (void)addr, (void)sig, (void)sig_len, (void)steal_len;
+    return 1;
+}
+
+/* a fake game action in the game's layout: keyword count, keywords, script name, Current.cfg name, state */
+static uint32_t g_kw[4] = {0xF006, 0, 23, 0x00FF0000}; /* {KeyPressed, I} */
+static uint32_t g_action[7];
+static uint32_t g_seen[2];
+
+static uint32_t __cdecl fake_sum(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { return a + b + c + d; }
+static uint32_t __cdecl fake_no_key(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+    (void)a, (void)b, (void)c, (void)d;
+    return 0; /* the game's menu: no key pressed this frame */
+}
+static uint32_t __cdecl fake_save(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+    (void)a, (void)b, (void)c, (void)d;
+    g_seen[0] = g_kw[0];
+    g_seen[1] = g_kw[2];
+    return 1;
+}
+
 static int run(const char *path, const core_host *host, int expect_kept)
 {
     HMODULE m = LoadLibraryA(path);
@@ -35,8 +66,9 @@ static int run(const char *path, const core_host *host, int expect_kept)
     core_init_t init = (core_init_t)GetProcAddress(m, "core_init");
     core_shutdown_t shutdown = (core_shutdown_t)GetProcAddress(m, "core_shutdown");
     core_mouse_t mouse = (core_mouse_t)GetProcAddress(m, "core_mouse");
+    core_hook_t hook = (core_hook_t)GetProcAddress(m, "core_hook");
     core_view_t view = (core_view_t)GetProcAddress(m, "core_view");
-    if (!init || !shutdown || !mouse || !view) {
+    if (!init || !shutdown || !mouse || !hook || !view) {
         printf("FAIL: missing export\n");
         return 0;
     }
@@ -52,6 +84,44 @@ static int run(const char *path, const core_host *host, int expect_kept)
     for (int i = 0; i < 100; i++)
         mouse(ms, 1);
     mouse(NULL, 0);
+
+    /* a game function no module handles is passed through to the original */
+    uint32_t a4[4] = {1, 2, 3, 4};
+    if (hook(0x401000, a4, fake_sum) != 10) {
+        printf("FAIL: core_hook did not pass an unhandled function through\n");
+        return 0;
+    }
+
+    /* Controls module, on a fake one-key action (the game's layout; key 23 = I) */
+    long none[4] = {0, 0, 0, 0}, right[4] = {0, 0, 0, 0};
+    ((unsigned char *)right)[13] = 0x80; /* rgbButtons[1] */
+    uint32_t args[4] = {(uint32_t)(uintptr_t)g_action, 1, 0, 0};
+    if (!expect_kept) {
+        mouse(none, 1);
+        mouse(right, 1); /* right click while the menu waits for a key */
+        if ((hook(ADDR_REBIND, args, fake_no_key) & 0xFF) != 1 || g_kw[0] != 0xF020 || g_kw[2] != 4) {
+            printf("FAIL: right click was not bound (keywords %X %X)\n", g_kw[0], g_kw[2]);
+            return 0;
+        }
+    } else {
+        mouse(none, 1);
+        if (g_kw[0] != 0xF020 || g_kw[2] != 4) {
+            printf("FAIL: mouse binding not back after the reload (keywords %X %X)\n", g_kw[0], g_kw[2]);
+            return 0;
+        }
+    }
+    const char *name = (const char *)(uintptr_t)hook(ADDR_KEYNAME, args, fake_no_key);
+    if (!name || strcmp(name, "R Mouse") != 0) {
+        printf("FAIL: menu name of the binding is %s\n", name ? name : "(null)");
+        return 0;
+    }
+    g_seen[0] = g_seen[1] = 0;
+    hook(ADDR_SAVE, args, fake_save);
+    if (g_seen[0] != 0xF006 || g_seen[1] != 23 || g_kw[0] != 0xF020 || g_kw[2] != 4) {
+        printf("FAIL: save saw %X %X (want the key F006 17), after it %X %X\n", g_seen[0], g_seen[1], g_kw[0], g_kw[2]);
+        return 0;
+    }
+
     unsigned char block[0x58] = {0};
     view(block);
     shutdown();
@@ -69,7 +139,11 @@ int main(int argc, char **argv)
     GetTempPathA(MAX_PATH, dir);
     char ini[MAX_PATH]; /* not there: every setting takes its default */
     snprintf(ini, sizeof ini, "%sTTQoL-test-missing.ini", dir);
-    core_host host = {CORE_API_VERSION, test_log, g_state, sizeof g_state, dir, ini};
+    core_host host = {CORE_API_VERSION, test_log, g_state, sizeof g_state, dir, ini, test_hook_function};
+    g_action[0] = 2;
+    g_action[1] = (uint32_t)(uintptr_t)g_kw;
+    g_action[2] = (uint32_t)(uintptr_t)"Camera_Key";
+    g_action[3] = (uint32_t)(uintptr_t)"Camera_Key";
 
     printf("first load:\n");
     if (!run(argv[1], &host, 0))
@@ -88,6 +162,9 @@ int main(int argc, char **argv)
         return 1;
     }
     FreeLibrary(m);
+    char written[MAX_PATH]; /* the Controls module's file, written by the save above */
+    snprintf(written, sizeof written, "%s\\TTQoL-controls.ini", dir);
+    DeleteFileA(written);
     printf("PASS\n");
     return 0;
 }

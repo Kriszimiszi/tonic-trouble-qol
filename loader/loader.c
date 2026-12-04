@@ -9,7 +9,8 @@
  *  - waits until the copy-protected game has unpacked its code and checks byte signatures,
  *  - hooks GetDeviceState on the game's DirectInput mouse (vtable slot; no game code patched),
  *  - replaces the game's 23-byte view-matrix copy at 0x442130 by an identical copy routine,
- *  - and hands both per-frame events to the core, TTQoL.dll, which runs the feature modules.
+ *  - detours the game functions the core asks for (hook_function in core_api.h),
+ *  - and hands all these events to the core, TTQoL.dll, which runs the feature modules.
  * The core is hot-reloaded: when TTQoL.dll or TTQoL.ini in the game folder changes,
  * the loader loads a fresh copy of the core and swaps it in between frames, keeping its state.
  *
@@ -140,6 +141,7 @@ static struct {
     HMODULE mod;
     core_shutdown_t shutdown;
     core_mouse_t mouse;
+    core_hook_t hook;
     core_view_t view;
     char path[MAX_PATH]; /* the live copy that is loaded */
 } g_core;
@@ -177,8 +179,9 @@ static void load_core(const char *why)
     core_init_t init = m ? (core_init_t)GetProcAddress(m, "core_init") : NULL;
     core_shutdown_t shutdown = m ? (core_shutdown_t)GetProcAddress(m, "core_shutdown") : NULL;
     core_mouse_t mouse = m ? (core_mouse_t)GetProcAddress(m, "core_mouse") : NULL;
+    core_hook_t hook = m ? (core_hook_t)GetProcAddress(m, "core_hook") : NULL;
     core_view_t view = m ? (core_view_t)GetProcAddress(m, "core_view") : NULL;
-    if (!init || !shutdown || !mouse || !view) {
+    if (!init || !shutdown || !mouse || !hook || !view) {
         tlog("core: %s is not a usable core (error %lu); keeping the current core", src, GetLastError());
         if (m)
             FreeLibrary(m);
@@ -198,6 +201,7 @@ static void load_core(const char *why)
         g_core.mod = m;
         g_core.shutdown = shutdown;
         g_core.mouse = mouse;
+        g_core.hook = hook;
         g_core.view = view;
         lstrcpyA(g_core.path, live);
     }
@@ -304,6 +308,98 @@ static void install_view_hook(void)
     VirtualProtect(p, 8, old, &old);
     FlushInstructionCache(GetCurrentProcess(), p, 8);
     tlog("view hook installed at %08X", ADDR_VIEW_COPY);
+}
+
+/* ------------------------------------------------------------------ */
+/* game function detours asked for by the core (host->hook_function)    */
+/* ------------------------------------------------------------------ */
+/* Each detour is a 5-byte JMP to one of the thunks below, which calls the core's core_hook under the core
+   lock (or the original, when no core is loaded). Detours stay for the whole session, so a hot-reloaded core
+   finds them in place; the original runs from a copy of its first bytes followed by a JMP back. */
+
+#define MAX_HOOKS 8
+static struct {
+    uint32_t addr;
+    game_fn_t orig;
+} g_hooks[MAX_HOOKS];
+static volatile LONG g_nhooks;
+
+static uint32_t run_hook(int i, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+    uint32_t args[4] = {a, b, c, d}, r;
+    EnterCriticalSection(&g_corecs);
+    if (g_core.hook)
+        r = g_core.hook(g_hooks[i].addr, args, g_hooks[i].orig);
+    else
+        r = g_hooks[i].orig(a, b, c, d);
+    LeaveCriticalSection(&g_corecs);
+    return r;
+}
+
+#define HOOK_THUNK(n)                                                                                       \
+    static uint32_t __cdecl hook_thunk##n(uint32_t a, uint32_t b, uint32_t c, uint32_t d)                   \
+    {                                                                                                       \
+        return run_hook(n, a, b, c, d);                                                                     \
+    }
+HOOK_THUNK(0)
+HOOK_THUNK(1)
+HOOK_THUNK(2)
+HOOK_THUNK(3)
+HOOK_THUNK(4)
+HOOK_THUNK(5)
+HOOK_THUNK(6)
+HOOK_THUNK(7)
+static const game_fn_t g_thunks[MAX_HOOKS] = {hook_thunk0, hook_thunk1, hook_thunk2, hook_thunk3,
+                                              hook_thunk4, hook_thunk5, hook_thunk6, hook_thunk7};
+
+/* Called by the core during core_init, so with the core lock held. */
+static int hook_function(uint32_t addr, const uint8_t *sig, uint32_t sig_len, uint32_t steal_len)
+{
+    for (LONG i = 0; i < g_nhooks; i++)
+        if (g_hooks[i].addr == addr)
+            return 1;
+    if (!sig || sig_len > 16 || steal_len < 5 || steal_len > sig_len || g_nhooks >= MAX_HOOKS)
+        return 0;
+    uint8_t *p = (uint8_t *)(uintptr_t)addr;
+    if (!mem_ok(addr, sig_len < 8 ? 8 : sig_len, READ_FLAGS) || memcmp(p, sig, sig_len) != 0) {
+        tlog("game function %08X is not as expected (hooked by something else?); not hooked", addr);
+        return 0;
+    }
+    uint8_t *tramp = VirtualAlloc(NULL, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tramp)
+        return 0;
+    memcpy(tramp, p, steal_len);
+    tramp[steal_len] = 0xE9;
+    int32_t back = (int32_t)((addr + steal_len) - ((uintptr_t)tramp + steal_len + 5));
+    memcpy(tramp + steal_len + 1, &back, 4);
+    FlushInstructionCache(GetCurrentProcess(), tramp, 32);
+
+    LONG n = g_nhooks;
+    g_hooks[n].addr = addr;
+    g_hooks[n].orig = (game_fn_t)(void *)tramp;
+    MemoryBarrier();
+    DWORD old;
+    if (!VirtualProtect(p, 8, PAGE_EXECUTE_READWRITE, &old)) {
+        tlog("VirtualProtect failed on %08X (error %lu); not hooked", addr, GetLastError());
+        VirtualFree(tramp, 0, MEM_RELEASE);
+        return 0;
+    }
+    g_nhooks = n + 1;
+    /* 5-byte JMP, written as one 8-byte compare-exchange (the rest of the 8 bytes is kept) */
+    union {
+        uint8_t b[8];
+        LONG64 q;
+    } cur, patch;
+    memcpy(cur.b, p, 8);
+    patch = cur;
+    int32_t rel = (int32_t)((uintptr_t)g_thunks[n] - (addr + 5));
+    patch.b[0] = 0xE9;
+    memcpy(patch.b + 1, &rel, 4);
+    InterlockedCompareExchange64((volatile LONG64 *)p, patch.q, cur.q);
+    VirtualProtect(p, 8, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, 8);
+    tlog("game function %08X hooked", addr);
+    return 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -421,6 +517,7 @@ static DWORD WINAPI worker(LPVOID unused)
     g_host.state_size = sizeof g_state;
     g_host.game_dir = g_dir;
     g_host.ini_path = g_ini;
+    g_host.hook_function = hook_function;
     delete_stale_copies();
     g_loaded_stamp = g_seen_stamp = watched_stamp();
     load_core("game start");
